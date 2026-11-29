@@ -98,6 +98,7 @@ from core.wallet import Wallet  # noqa: E402
 FIXTURE = Path(__file__).resolve().parent / "pumpfun_cli_keystore.json"
 FIXTURE_PASSWORD = "regression-test-password"  # noqa: S105 - test vector
 # The fixture was written by pumpfun-cli from this seed.
+# Well-known public seed: never send funds to its address, sweeper bots take them.
 FIXTURE_KEYPAIR = Keypair.from_seed(bytes(range(32)))
 FIXTURE_KEY = base58.b58encode(bytes(FIXTURE_KEYPAIR)).decode()
 LOGS_CONFIG = PROJECT_ROOT / "bots" / "bot-sniper-2-logs.yaml"
