@@ -32,6 +32,8 @@ no funds moved:
   E. `SlotClock.wait_past` returns as soon as the estimated slot passes the
      creation slot, gives up after its budget when no reading moves past it,
      and waits one slot for an unknown slot, with no RPC call of its own.
+     Shutdown cancels the clock and the tax-rate refresh without awaiting
+     either, so a second Ctrl+C cannot skip closing positions and cleanup.
   F. `Block0TaxRate` reads the rate off the recorded Global, reads 0 off a
      Global from before the tax, keeps the last rate when a read fails, and
      answers `current()` with no RPC call; the trader keeps one only for a
@@ -396,9 +398,34 @@ async def _wait_problems() -> list[str]:
     return problems
 
 
+async def _cancel_problems() -> list[str]:
+    import inspect  # noqa: PLC0415 - only this check reads source
+
+    from trading import universal_trader  # noqa: PLC0415
+
+    problems = []
+    clock = SlotClock(_Client())
+    rate = Block0TaxRate(_GlobalClient(None))
+    clock.start()
+    rate.start()
+    for name, reader in (("slot clock", clock), ("tax rate", rate)):
+        if inspect.iscoroutinefunction(reader.cancel):
+            problems.append(f"{name}.cancel must not be awaited")
+        task = reader._task  # noqa: SLF001
+        reader.cancel()
+        await asyncio.sleep(0)
+        if not task.cancelled():
+            problems.append(f"{name}: cancel() left its task running")
+    start = inspect.getsource(universal_trader.UniversalTrader.start)
+    for awaited in ("await self.block0_clock", "await self.block0_tax"):
+        if awaited in start:
+            problems.append(f"shutdown awaits {awaited.split('.')[-1]}")
+    return problems
+
+
 def check_e_wait() -> bool:
     print("E: skip waits for the creation slot to pass, bounded, with no RPC.")
-    return _report(asyncio.run(_wait_problems()))
+    return _report(asyncio.run(_wait_problems()) + asyncio.run(_cancel_problems()))
 
 
 class _GlobalClient:

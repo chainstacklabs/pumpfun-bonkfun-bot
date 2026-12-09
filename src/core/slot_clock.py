@@ -42,6 +42,12 @@ class SlotClock:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="slot-clock")
 
+    def cancel(self) -> None:
+        """Stop reading without waiting: safe on a shutdown path that must not
+        be interrupted by a second cancellation."""
+        if self._task is not None:
+            self._task.cancel()
+
     async def stop(self) -> None:
         if self._task is not None:
             self._task.cancel()

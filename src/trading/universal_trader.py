@@ -440,10 +440,12 @@ class UniversalTrader:
         finally:
             if self._balance_read is not None:
                 self._balance_read.cancel()
+            # Cancelled, not awaited: an await here would let a second Ctrl+C
+            # skip the position shutdown and cleanup below.
             if self.block0_clock is not None:
-                await self.block0_clock.stop()
+                self.block0_clock.cancel()
             if self.block0_tax is not None:
-                await self.block0_tax.stop()
+                self.block0_tax.cancel()
             # Shutdown or an error: stop what is still open and wait for each
             # position task to end, so cleanup never races a sell.
             await positions.stop()

@@ -60,10 +60,10 @@ class Block0TaxRate:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="block0-tax")
 
-    async def stop(self) -> None:
+    def cancel(self) -> None:
+        """Stop refreshing without waiting, so shutdown has nothing to await."""
         if self._task is not None:
             self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
 
     async def _run(self) -> None:
         while True:
