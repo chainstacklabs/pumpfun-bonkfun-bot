@@ -113,6 +113,7 @@ Main fields in `trades/trades.log`:
 - `price` — for a buy, the fill price that take profit and stop loss count from; for a sell, the price per token received.
 - `quote_amount` — what the wallet received, negative when it spent, protocol fees included.
 - `network_fee_sol`, `rent_deposit_sol`, `rent_refund_sol` — the transaction fee, and rent paid into or returned from token accounts.
+- `block0_fee` — the part of `quote_amount` that was pump.fun's block 0 tax; 0 unless the trade landed in the coin's creation slot.
 - `pnl` — on a sell, that sale's realized profit or loss in the quote asset.
 - `from_chain: false` — the transaction couldn't be read in time, so the figures are estimates.
 
@@ -148,7 +149,7 @@ Usually the bot then makes no RPC call between detecting a coin and sending the 
 
 - `curve_refresh_budget` (seconds, default 2.0) — how long that read may take before the bot skips the coin. Raise it to buy more coins on a slow endpoint; lower it to skip faster.
 - `trust_create_event` (default `true`) — set `false` to always read the curve first.
-- `block0` (default `pay`) — a pump.fun buy that lands in the coin's creation slot pays pump.fun's block 0 tax on top of the usual fees. `pay` sends at once and pays it; the log says so when a buy did. `skip` waits until the bot sees the next slot before buying (at most 2 seconds, no extra RPC call on the buy path), giving up the creation slot to avoid the tax. Only extreme fast mode buys that early: the regular path waits `wait_after_creation` first.
+- `block0` (default `pay`) — a pump.fun buy that lands in the coin's creation slot pays pump.fun's block 0 tax on top of the usual fees. `pay` sends at once and pays it: the bot reads the tax rate at startup and every minute after, and raises the buy's cost cap by it so the tax never makes a buy fail; the log and `trades.log` say what a buy paid. `skip` waits until the bot sees the next slot before buying (at most 2 seconds, no extra RPC call on the buy path), giving up the creation slot to avoid the tax. Only extreme fast mode buys that early: the regular path waits `wait_after_creation` first.
 
 A coin that has already graduated trades in its pool: PumpSwap for pump.fun, Raydium CPMM for LaunchLab. This mode skips such coins, because a pool buy is sized from the pool. With the mode off, the bot buys them there for exactly the configured amount.
 

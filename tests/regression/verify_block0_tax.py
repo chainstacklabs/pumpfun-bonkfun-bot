@@ -32,6 +32,14 @@ no funds moved:
   E. `SlotClock.wait_past` returns as soon as the estimated slot passes the
      creation slot, gives up after its budget when no reading moves past it,
      and waits one slot for an unknown slot, with no RPC call of its own.
+  F. `Block0TaxRate` reads the rate off the recorded Global, reads 0 off a
+     Global from before the tax, keeps the last rate when a read fails, and
+     answers `current()` with no RPC call; the trader keeps one only for a
+     pump.fun launch bot under `pay`.
+  G. Under `pay`, a pump.fun curve buy's `max_sol_cost` makes room for the
+     tax on top of slippage, in extreme fast mode and on the regular path, so
+     a buy that lands in the creation slot is not refused for it; without a
+     rate (`skip`) the cap is as before.
 
 Usage:
     uv run tests/regression/verify_block0_tax.py
@@ -64,7 +72,16 @@ from core.pubkeys import WSOL_MINT  # noqa: E402
 from core.slot_clock import SLOT_SECONDS, SlotClock  # noqa: E402
 from core.trade_deltas import TradeDeltas, read_trade_deltas  # noqa: E402
 from interfaces.core import EventParser, Platform, TokenInfo  # noqa: E402
+from core.pubkeys import SystemAddresses  # noqa: E402
+from interfaces.core import ConfirmationStatus  # noqa: E402
+from platforms import PlatformImplementations  # noqa: E402
+from platforms.pumpfun.address_provider import (  # noqa: E402
+    PumpFunAddresses,
+    PumpFunAddressProvider,
+)
+from platforms.pumpfun.block0_tax import Block0TaxRate, block0_tax_bps  # noqa: E402
 from platforms.pumpfun.curve_manager import decode_bonding_curve  # noqa: E402
+from platforms.pumpfun.instruction_builder import PumpFunInstructionBuilder  # noqa: E402
 from platforms.pumpfun.event_parser import PumpFunEventParser  # noqa: E402
 from trading import platform_aware  # noqa: E402
 from trading.settings import TraderSettings  # noqa: E402
@@ -384,6 +401,170 @@ def check_e_wait() -> bool:
     return _report(asyncio.run(_wait_problems()))
 
 
+class _GlobalClient:
+    """Serves the recorded Global, or fails; counts calls."""
+
+    def __init__(self, data: bytes | None) -> None:
+        self.data = data
+        self.calls = 0
+
+    async def get_account_info(self, *_a: object, **_k: object) -> SimpleNamespace:
+        self.calls += 1
+        if self.data is None:
+            raise RuntimeError("node unavailable")  # noqa: TRY003
+        return SimpleNamespace(data=self.data)
+
+
+async def _rate_problems() -> list[str]:
+    problems = []
+    raw = base64.b64decode(_fixture()["global"]["data_base64"])
+    if block0_tax_bps(raw) != TAX_BPS or block0_tax_bps(raw[:GLOBAL_TAX_OFFSET]) != 0:
+        problems.append("block0_tax_bps off the recorded or a pre-tax Global")
+    client = _GlobalClient(raw)
+    rate = Block0TaxRate(client)
+    if rate.current() != 0:
+        problems.append(f"before any read: {rate.current()}")
+    await rate.read()
+    client.data = None
+    await rate.read()
+    calls = client.calls
+    if rate.current() != TAX_BPS or client.calls != calls:
+        problems.append(f"after a failed read: {rate.current()}, calls {client.calls}")
+    return problems
+
+
+def _tracker_problems() -> list[str]:
+    from trading import universal_trader  # noqa: PLC0415 - patched below
+
+    problems = []
+    originals = (
+        universal_trader.SolanaClient,
+        universal_trader.ListenerFactory.create_listener,
+    )
+    universal_trader.SolanaClient = lambda *_a, **_k: SimpleNamespace(rpc_endpoint="")
+    universal_trader.ListenerFactory.create_listener = staticmethod(
+        lambda **_k: SimpleNamespace()
+    )
+    try:
+        for block0, want in (("pay", True), ("skip", False)):
+            trader = universal_trader.UniversalTrader(_settings(block0))
+            if (trader.block0_tax is not None) != want:
+                problems.append(f"{block0}: tax tracker {trader.block0_tax}")
+            if (trader.buyer.block0_tax_bps is not None) != want:
+                problems.append(f"{block0}: buyer rate {trader.buyer.block0_tax_bps}")
+    finally:
+        universal_trader.SolanaClient = originals[0]
+        universal_trader.ListenerFactory.create_listener = staticmethod(originals[1])
+    return problems
+
+
+def check_f_rate() -> bool:
+    print("F: the rate is read off Global and kept without a call per buy.")
+    return _report(asyncio.run(_rate_problems()) + _tracker_problems())
+
+
+BUY_AMOUNT = 0.002
+SLIPPAGE = 0.5
+FAST_TOKENS = 50_000
+PRICE = 0.00000004
+TRADER = Pubkey.from_string("11111111111111111111111111111112")
+
+
+class _SendClient:
+    def __init__(self) -> None:
+        self.sent: list = []
+
+    async def build_and_send_transaction(
+        self, instructions: list, *_a: object, **_k: object
+    ) -> str:
+        self.sent.append(instructions)
+        return "STUB_SIGNATURE"
+
+    async def confirm_transaction_detailed(
+        self, *_a: object, **_k: object
+    ) -> ConfirmationStatus:
+        return ConfirmationStatus.REVERTED
+
+
+class _Curve:
+    async def get_pool_state(self, _pool, commitment=None) -> dict:  # noqa: ANN001, ARG002
+        return {
+            "price_per_token": PRICE,
+            "quote_mint": WSOL_MINT,
+            "creator": str(TRADER),
+            "is_mayhem_mode": False,
+            "is_cashback_coin": False,
+        }
+
+
+async def _no_fee(_accounts: list) -> None:
+    return None
+
+
+def _max_sol_cost(*, extreme_fast: bool, rate: int | None) -> int:
+    provider = PumpFunAddressProvider()
+    mint = Pubkey.new_unique()
+    curve = provider.derive_pool_address(mint)
+    coin = TokenInfo(
+        name="T",
+        symbol="T",
+        uri="",
+        mint=mint,
+        platform=Platform.PUMP_FUN,
+        bonding_curve=curve,
+        associated_bonding_curve=provider.derive_associated_bonding_curve(
+            mint, curve, SystemAddresses.TOKEN_2022_PROGRAM
+        ),
+        user=TRADER,
+        creator=TRADER,
+        creator_vault=provider.derive_creator_vault(TRADER),
+        token_program_id=SystemAddresses.TOKEN_2022_PROGRAM,
+        quote_mint=WSOL_MINT,
+        state_from_event=True,
+    )
+    platform_aware.get_platform_implementations = lambda _p, _c: (
+        PlatformImplementations(
+            address_provider=provider,
+            instruction_builder=PumpFunInstructionBuilder(_idl()),
+            curve_manager=_Curve(),
+            event_parser=None,
+        )
+    )
+    client = _SendClient()
+    buyer = platform_aware.PlatformAwareBuyer(
+        client,
+        SimpleNamespace(pubkey=TRADER, keypair=None),
+        SimpleNamespace(calculate_priority_fee=_no_fee),
+        amount=BUY_AMOUNT,
+        slippage=SLIPPAGE,
+        max_retries=1,
+        extreme_fast_token_amount=FAST_TOKENS,
+        extreme_fast_mode=extreme_fast,
+        block0_tax_bps=None if rate is None else (lambda: rate),
+    )
+    asyncio.run(buyer.execute(coin))
+    buy = next(ix for ix in client.sent[0] if ix.program_id == PumpFunAddresses.PROGRAM)
+    return int.from_bytes(bytes(buy.data)[16:24], "little")
+
+
+def check_g_cost_cap() -> bool:
+    print("G: under pay a curve buy's cost cap makes room for the tax.")
+    base = int(BUY_AMOUNT * 1e9 * (1 + SLIPPAGE))
+    taxed = int(BUY_AMOUNT * 1e9 * (1 + SLIPPAGE) * (1 + TAX_BPS / 10_000))
+    results = []
+    for fast in (True, False):
+        mode = "extreme fast" if fast else "regular path"
+        with_rate = _max_sol_cost(extreme_fast=fast, rate=TAX_BPS)
+        without = _max_sol_cost(extreme_fast=fast, rate=None)
+        results.append(
+            _check(f"{mode}, pay", with_rate == taxed, f"{with_rate} want {taxed}")
+        )
+        results.append(
+            _check(f"{mode}, no rate", without == base, f"{without} want {base}")
+        )
+    return all(results)
+
+
 def main() -> int:
     results = [
         check_a_layouts(),
@@ -391,6 +572,8 @@ def main() -> int:
         check_c_log_line(),
         check_d_config(),
         check_e_wait(),
+        check_f_rate(),
+        check_g_cost_cap(),
     ]
     for ok in results:
         print("  PASS" if ok else "  FAIL")

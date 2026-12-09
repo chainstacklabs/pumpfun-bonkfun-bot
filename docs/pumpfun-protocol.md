@@ -294,8 +294,11 @@ the trader is the coin's tax-exempt creator.
   and is never taxed; its next trade grows it.
 - A trade is taxed when the slot it lands in is at most `created_at_slot` and
   its user is not `tax_exempt_creator`. A bot can't know its landing slot in
-  advance, so `trade.block0` chooses: `pay` (default) sends at once, `skip`
-  holds the buy until the bot's slot clock is past the creation slot.
+  advance, so `trade.block0` chooses: `pay` (default) sends at once and
+  raises the buy's `max_sol_cost` by the rate (`platforms/pumpfun/block0_tax.py`
+  reads it before trading and every minute after, never on the buy path), so
+  the tax cannot make a buy revert `TooMuchSolRequired`; `skip` holds the buy
+  until the bot's slot clock is past the creation slot.
 - `TradeEvent` carries `shareholders: vec<Shareholder>` before its trailing
   fields; a decoder without `vec` support misreads everything after it,
   `block0_fee` included.
