@@ -7,6 +7,7 @@ or gave. Only a transaction the wallet paid for is read, as the bot's own are:
 rent in its token accounts is then rent it put in or took back.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from solders.pubkey import Pubkey
@@ -43,6 +44,9 @@ class TradeDeltas:
     venue_quote_raw: int | None = None
     #: The slot the transaction landed in; None when the result does not say.
     slot: int | None = None
+    #: The part of the protocol fee in `quote_raw` that was a launchpad's block 0
+    #: tax: charged on a trade in the coin's creation slot. 0 when none.
+    block0_fee_raw: int = 0
 
 
 def _account_keys(result: dict) -> list[str]:
@@ -140,6 +144,7 @@ def read_trade_deltas(
     mint: Pubkey,
     quote_mint: Pubkey | None,
     venue_account: Pubkey | str | None = None,
+    block0_fee: Callable[[list[str]], int] | None = None,
 ) -> TradeDeltas | None:
     """The wallet's side of a landed trade.
 
@@ -148,6 +153,8 @@ def read_trade_deltas(
         quote_mint: Raw or normalized
         venue_account: Where a buy's SOL lands (curve, or the pool's quote
             vault), to read the fill price off
+        block0_fee: Reads the block 0 tax off the transaction's logs, as the
+            venue's event parser does; None reads none
 
     Returns:
         The deltas, or None when the transaction reverted, the wallet did not
@@ -200,4 +207,7 @@ def read_trade_deltas(
         other_lamports=0 if sol_quote else moved,
         venue_quote_raw=venue_quote,
         slot=result.get("slot"),
+        block0_fee_raw=(
+            block0_fee(meta.get("logMessages") or []) if block0_fee is not None else 0
+        ),
     )

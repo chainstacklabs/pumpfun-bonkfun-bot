@@ -418,6 +418,30 @@ class PumpFunEventParser(EventParser):
             logger.exception("Failed to parse token creation from logs")
             return None
 
+    def block0_fee_raw(self, logs: list[str], mint: Pubkey) -> int:
+        """The block 0 tax a landed trade of `mint` paid, in raw quote units.
+
+        Summed over the `TradeEvent`s pump.fun itself emitted for `mint`; the
+        tax is part of each event's `fee`, not added to it. 0 when no event
+        carries it, as on a trade outside the coin's creation slot.
+        """
+        from_program = self._emitted_by_program(logs)
+        total = 0
+        for index, log in enumerate(logs):
+            if not log.startswith("Program data: "):
+                continue
+            if from_program is not None and not from_program[index]:
+                continue
+            try:
+                data = base64.b64decode(log.split("Program data: ", 1)[1].strip())
+            except (ValueError, TypeError):
+                continue
+            event = self._idl_parser.decode_event_data(data, "TradeEvent")
+            fields = (event or {}).get("fields", {})
+            if str(fields.get("mint")) == str(mint):
+                total += int(fields.get("block0_fee") or 0)
+        return total
+
     def _emitted_by_program(self, logs: list[str]) -> list[bool] | None:
         """Flag, per log line, whether pump.fun's own invocation emitted it.
 

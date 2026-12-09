@@ -75,6 +75,11 @@ trade:
   # the coin. Use listener_type "geyser" if you want the curve read.
   trust_create_event: true
 
+  # A buy landing in the coin's creation slot pays pump.fun's block 0 tax.
+  # "pay": send at once and pay it. "skip": wait for the next slot first.
+  # Shreds see a create before it lands, so this listener reaches block 0 most.
+  block0: pay
+
 # Priority fees: transaction speed vs cost.
 # Note: dynamic mode costs an extra RPC call, which slows the buy.
 priority_fees:

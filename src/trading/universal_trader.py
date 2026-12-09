@@ -117,6 +117,11 @@ def _pubkeys(mints: set[str]) -> set[Pubkey]:
 class UniversalTrader:
     """Universal trading coordinator that works with any supported platform."""
 
+    #: `trade.block0`; class defaults keep a trader built without `__init__` on
+    #: `pay`, which needs no clock.
+    block0: str = "pay"
+    block0_clock: SlotClock | None = None
+
     #: Seconds shutdown cleanup may take before the process exits regardless.
     #: Cleanup settles once, then closes a session's traded coins a few at a
     #: time, so this has to cover all of them, not one.
@@ -301,6 +306,11 @@ class UniversalTrader:
         self.buyer.on_sent = self.positions.hold_pending
 
         self.extreme_fast_mode = settings.extreme_fast_mode
+        self.block0 = settings.block0
+        # Started on the first buy that waits; reads the slot in the background.
+        self.block0_clock = (
+            SlotClock(self.solana_client) if settings.block0 == "skip" else None
+        )
         self.wait_time_after_creation = settings.wait_time_after_creation
         self.wait_time_before_new_token = settings.wait_time_before_new_token
         self.yolo_mode = settings.yolo_mode
@@ -415,6 +425,8 @@ class UniversalTrader:
         finally:
             if self._balance_read is not None:
                 self._balance_read.cancel()
+            if self.block0_clock is not None:
+                await self.block0_clock.stop()
             # Shutdown or an error: stop what is still open and wait for each
             # position task to end, so cleanup never races a sell.
             await positions.stop()
@@ -422,6 +434,33 @@ class UniversalTrader:
             await self._read_given_up_rent()
             self._report_session()
             logger.info("Universal Trader has shut down")
+
+    #: Seconds `trade.block0: skip` waits for the creation slot to pass before
+    #: buying anyway.
+    BLOCK0_WAIT_BUDGET = 2.0
+
+    async def _wait_past_creation_slot(self, token_info: TokenInfo) -> None:
+        """Under `trade.block0: skip`, hold the buy until the creation slot is over.
+
+        Best effort: the slot is the bot's estimate, so a buy can still land in
+        the creation slot and pay the tax. The create counts as seen now, so a
+        listener that reports it late makes the wait longer, never shorter. A
+        coin with no known creation slot waits one slot. Reads nothing over RPC
+        on this path; the clock reads the node in the background.
+        """
+        clock = self.block0_clock
+        if clock is None:
+            return
+        clock.start()
+        clock.observe(token_info.creation_slot)
+        if await clock.wait_past(token_info.creation_slot, self.BLOCK0_WAIT_BUDGET):
+            return
+        if token_info.creation_slot is not None:
+            logger.warning(
+                f"Could not see slot {token_info.creation_slot} end within "
+                f"{self.BLOCK0_WAIT_BUDGET:g}s; buying {token_info.symbol} anyway, "
+                f"which may pay the block 0 tax"
+            )
 
     async def _warm_up(self) -> None:
         """Check the node, resolve the quote mints and read the wallet's balance."""
@@ -713,6 +752,13 @@ class UniversalTrader:
                 f"{token_quote_mint} worth of {token_info.symbol} "
                 f"({token_info.mint})..."
             )
+            # Only a pump.fun launch can land in its own creation slot.
+            if (
+                self.block0 == "skip"
+                and self.intake.entry == "new_launch"
+                and token_info.platform == Platform.PUMP_FUN
+            ):
+                await self._wait_past_creation_slot(token_info)
             buy_result: TradeResult = await self.buyer.execute(token_info)
             self._check_balance()
 

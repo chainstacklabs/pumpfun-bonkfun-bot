@@ -273,6 +273,36 @@ can still log a `CreatePoolEvent`.
   (2006). Every path that reads the curve before a buy or sell takes the creator
   from that read; only the zero-RPC `extreme_fast_mode` buy trades on the event's.
 
+## Block 0 tax
+
+A trade that lands in a coin's creation slot pays an extra protocol fee, unless
+the trader is the coin's tax-exempt creator.
+
+- **The rate is `Global.block0_tax_bps`**, the last field of `Global` (bytes
+  1096..1104 of a 1104-byte account). pump.fun's docs have announced it as 0
+  while the chain charged more: read it from the account, never from the docs.
+- **It is added to the protocol fee.** A taxed trade's `TradeEvent` shows
+  `fee_basis_points` as the protocol rate plus the tax, and `block0_fee` as the
+  part of `fee` that was the tax, included in `fee`, not on top of it. The
+  creator fee is unchanged. It applies to buys and sells, on every curve trade
+  instruction.
+- **The curve says who is exempt and since when.** `BondingCurve` gained
+  `created_at_slot` (u64) and `tax_exempt_creator` (pubkey), 206 bytes in
+  all. `tax_exempt_creator` is the `creator` argument of `create`/`create_v2`,
+  so on a holder-reward coin it is the creator's wallet, not
+  `BondingCurve.creator`. A curve from before the upgrade reads both as zero
+  and is never taxed; its next trade grows it.
+- A trade is taxed when the slot it lands in is at most `created_at_slot` and
+  its user is not `tax_exempt_creator`. A bot can't know its landing slot in
+  advance, so `trade.block0` chooses: `pay` (default) sends at once, `skip`
+  holds the buy until the bot's slot clock is past the creation slot.
+- `TradeEvent` carries `shareholders: vec<Shareholder>` before its trailing
+  fields; a decoder without `vec` support misreads everything after it,
+  `block0_fee` included.
+- PumpSwap is not taxed. A `multi_hop_swap` through a curve in its creation
+  slot by a taxed wallet only routes on the leg that pays the protocol fee
+  (`MultiHopBlock0TaxLegRequired`, 6113).
+
 ## Holder reward coins
 
 `create_v2` can set `is_holder_reward` so the creator fee is set aside for holders

@@ -289,6 +289,7 @@ async def read_deltas(
     wallet: Pubkey,
     token_info: TokenInfo,
     venue_account: Pubkey | str | None = None,
+    block0_fee: Callable[[list[str]], int] | None = None,
 ) -> TradeDeltas | None:
     """What a landed trade did to the wallet; None when it can't be read.
 
@@ -302,11 +303,29 @@ async def read_deltas(
             token_info.mint,
             normalize_quote_mint(token_info.quote_mint),
             venue_account,
+            block0_fee,
         )
     except Exception as e:
         logger.warning(f"Could not read transaction {str(signature)[:16]}...: {e}")
         logger.debug("Reading the transaction failed", exc_info=True)
         return None
+
+
+def log_block0_fee(token_info: TokenInfo, deltas: TradeDeltas) -> None:
+    """Say so when a trade landed in the coin's creation slot and paid its tax."""
+    if not deltas.block0_fee_raw:
+        return
+    quote_mint = normalize_quote_mint(token_info.quote_mint)
+    label = quote_symbol(quote_mint)
+    try:
+        unit = quote_units_per_token(quote_mint)
+        amount = f"{deltas.block0_fee_raw / unit:.9f} {label}"
+    except ValueError:
+        amount = f"{deltas.block0_fee_raw} raw {label}"
+    logger.info(
+        f"{token_info.symbol} landed in its creation slot and paid the block 0 "
+        f"tax: {amount} (included in the protocol fees above)"
+    )
 
 
 def log_deltas(side: str, token_info: TokenInfo, deltas: TradeDeltas) -> None:
@@ -700,12 +719,18 @@ class PlatformAwareBuyer(Trader):
             if status is ConfirmationStatus.SUCCESS:
                 logger.info(f"Buy transaction confirmed: {tx_signature}")
 
+                parser = implementations.event_parser
                 deltas = await read_deltas(
                     self.client,
                     tx_signature,
                     self.wallet.pubkey,
                     token_info,
                     venue_account=quote_destination,
+                    block0_fee=(
+                        None
+                        if parser is None
+                        else lambda logs: parser.block0_fee_raw(logs, token_info.mint)
+                    ),
                 )
                 # The fill is what the venue took in, protocol fees left out:
                 # exits measure from it. What the wallet paid is in `deltas`.
@@ -713,6 +738,7 @@ class PlatformAwareBuyer(Trader):
                 if deltas is not None and deltas.tokens_raw > 0:
                     tokens_raw, quote_spent = deltas.tokens_raw, deltas.venue_quote_raw
                     log_deltas("Buy", token_info, deltas)
+                    log_block0_fee(token_info, deltas)
                 else:
                     deltas = None
 
