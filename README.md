@@ -16,9 +16,11 @@ A Solana trading bot for **pump.fun** and for **letsbonk.fun**, **StonkFun** and
 
 For a step-by-step guide, see [Solana: Creating a trading and sniping pump.fun bot](https://docs.chainstack.com/docs/solana-creating-a-pumpfun-bot?utm_source=github&utm_medium=referral&utm_campaign=pumpfun-bonkfun-bot). Where the guide and this README differ, follow the README.
 
-> **Also by Chainstack** — if you prefer a terminal interface or want to give an AI agent trading capabilities:
+> **Also by Chainstack**
 > - [**pumpfun-cli**](https://github.com/chainstacklabs/pumpfun-cli) — CLI for trading on pump.fun and Raydium LaunchLab launchpads (letsbonk.fun, StonkFun) and launching pump.fun coins; routes each trade to the bonding curve, PumpSwap or Raydium CPMM.
-> - [**pumpclaw**](https://github.com/chainstacklabs/pumpclaw) — agent skill that lets AI assistants (OpenClaw, Claude Code, Cursor, Codex) use pumpfun-cli.
+> - [**pumpclaw**](https://github.com/chainstacklabs/pumpclaw) — agent skill that lets AI agents use pumpfun-cli.
+> - [**polyclaw**](https://github.com/chainstacklabs/polyclaw) — agent skill for trading Polymarket prediction markets from chat.
+> - [**hyperliquid-trading-bot**](https://github.com/chainstacklabs/hyperliquid-trading-bot) — grid trading bot for Hyperliquid.
 
 ---
 
