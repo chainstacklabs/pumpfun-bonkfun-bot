@@ -216,6 +216,7 @@ def build_trader_settings(
         # Extreme fast mode settings
         extreme_fast_mode=cfg["trade"].get("extreme_fast_mode", False),
         extreme_fast_token_amount=cfg["trade"].get("extreme_fast_token_amount", 30),
+        block0=cfg["trade"].get("block0", "pay"),
         curve_refresh_budget=cfg["trade"].get("curve_refresh_budget", 2.0),
         trust_create_event=cfg["trade"].get("trust_create_event", True),
         # Quote asset configuration (pump.fun non-SOL pairs)

@@ -9,7 +9,9 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 #: Seconds per slot the cluster targets; real slots run a little longer.
-SLOT_SECONDS = 0.4
+SLOT_SECONDS = 0.2
+#: Seconds between checks while waiting for a slot to pass.
+_POLL_SECONDS = 0.02
 
 
 class SlotClock:
@@ -40,6 +42,12 @@ class SlotClock:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="slot-clock")
 
+    def cancel(self) -> None:
+        """Stop reading without waiting: safe on a shutdown path that must not
+        be interrupted by a second cancellation."""
+        if self._task is not None:
+            self._task.cancel()
+
     async def stop(self) -> None:
         if self._task is not None:
             self._task.cancel()
@@ -69,6 +77,35 @@ class SlotClock:
         last = self._readings.get("stream")
         if last is None or slot >= last[0] or now - last[1] > self.STALE_SECONDS:
             self._readings["stream"] = (slot, now)
+
+    def current(self) -> int | None:
+        """The cluster's newest slot now, estimated; None with no fresh reading."""
+        now = monotonic()
+        estimates = [
+            reading + int((now - read_at) / SLOT_SECONDS)
+            for reading, read_at in self._readings.values()
+            if now - read_at <= self.STALE_SECONDS
+        ]
+        return max(estimates) if estimates else None
+
+    async def wait_past(self, slot: int | None, budget: float) -> bool:
+        """Wait until the cluster has moved past `slot`, at most `budget` seconds.
+
+        Returns:
+            True once the newest slot is past `slot`. False when `slot` is
+            None, which waits one slot, or when `budget` ran out first.
+        """
+        if slot is None:
+            await asyncio.sleep(SLOT_SECONDS)
+            return False
+        deadline = monotonic() + budget
+        while True:
+            current = self.current()
+            if current is not None and current > slot:
+                return True
+            if monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(_POLL_SECONDS, max(0.0, deadline - monotonic())))
 
     def age(self, slot: int | None) -> float | None:
         """Seconds since `slot`, at `SLOT_SECONDS` a slot.

@@ -59,6 +59,9 @@ class TraderSettings:
 
     extreme_fast_mode: bool = False
     extreme_fast_token_amount: int = 30
+    # A buy that lands in a pump.fun coin's creation slot pays the block 0 tax:
+    # "pay" sends at once and pays it, "skip" waits for the next slot first.
+    block0: str = "pay"
     curve_refresh_budget: float = 2.0
     trust_create_event: bool = True
 

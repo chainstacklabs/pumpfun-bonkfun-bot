@@ -522,6 +522,13 @@ class CurveManager(ABC):
 class EventParser(ABC):
     """Abstract interface for parsing platform-specific token creation events."""
 
+    def block0_fee_raw(self, logs: list[str], mint: Pubkey) -> int:  # noqa: ARG002
+        """The block 0 tax a landed trade of `mint` paid, in raw quote units.
+
+        0 on a platform that charges none. `logs` are the transaction's.
+        """
+        return 0
+
     @property
     @abstractmethod
     def platform(self) -> Platform:

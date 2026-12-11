@@ -1065,6 +1065,7 @@ class SolanaClient:
         mint: Pubkey,
         quote_mint: Pubkey | None,
         venue_account: Pubkey | str | None = None,
+        block0_fee: Callable[[list[str]], int] | None = None,
     ) -> TradeDeltas | None:
         """What a landed buy or sell did to the wallet, from its transaction.
 
@@ -1072,6 +1073,7 @@ class SolanaClient:
             quote_mint: The coin's quote asset, raw or normalized
             venue_account: As in `read_trade_deltas`: where a buy's quote
                 lands, to read its fill
+            block0_fee: As in `read_trade_deltas`
 
         Returns:
             The deltas; None when the transaction cannot be read within
@@ -1097,7 +1099,9 @@ class SolanaClient:
                 f"its amounts are not read"
             )
             return None
-        deltas = read_trade_deltas(result, wallet, mint, quote_mint, venue_account)
+        deltas = read_trade_deltas(
+            result, wallet, mint, quote_mint, venue_account, block0_fee
+        )
         if deltas is None:
             logger.warning(
                 f"Transaction {signature[:16]}... shows no token account of "

@@ -289,6 +289,7 @@ async def read_deltas(
     wallet: Pubkey,
     token_info: TokenInfo,
     venue_account: Pubkey | str | None = None,
+    block0_fee: Callable[[list[str]], int] | None = None,
 ) -> TradeDeltas | None:
     """What a landed trade did to the wallet; None when it can't be read.
 
@@ -302,11 +303,29 @@ async def read_deltas(
             token_info.mint,
             normalize_quote_mint(token_info.quote_mint),
             venue_account,
+            block0_fee,
         )
     except Exception as e:
         logger.warning(f"Could not read transaction {str(signature)[:16]}...: {e}")
         logger.debug("Reading the transaction failed", exc_info=True)
         return None
+
+
+def log_block0_fee(token_info: TokenInfo, deltas: TradeDeltas) -> None:
+    """Say so when a trade landed in the coin's creation slot and paid its tax."""
+    if not deltas.block0_fee_raw:
+        return
+    quote_mint = normalize_quote_mint(token_info.quote_mint)
+    label = quote_symbol(quote_mint)
+    try:
+        unit = quote_units_per_token(quote_mint)
+        amount = f"{deltas.block0_fee_raw / unit:.9f} {label}"
+    except ValueError:
+        amount = f"{deltas.block0_fee_raw} raw {label}"
+    logger.info(
+        f"{token_info.symbol} landed in its creation slot and paid the block 0 "
+        f"tax: {amount} (included in the protocol fees above)"
+    )
 
 
 def log_deltas(side: str, token_info: TokenInfo, deltas: TradeDeltas) -> None:
@@ -419,6 +438,7 @@ class PlatformAwareBuyer(Trader):
         curve_refresh_budget: float = 2.0,
         *,
         trust_create_event: bool = True,
+        block0_tax_bps: Callable[[], int] | None = None,
     ):
         """Initialize platform-aware token buyer.
 
@@ -443,12 +463,17 @@ class PlatformAwareBuyer(Trader):
                 state_from_event, so extreme_fast_mode makes zero RPC calls
                 between detection and submission. False forces the refresh for
                 every listener.
+            block0_tax_bps: The pump.fun block 0 tax rate now, read with no RPC
+                call; a pump.fun curve buy's cost cap makes room for it, so a
+                buy landing in the coin's creation slot is not refused for its
+                tax. None leaves the cap as it was (`trade.block0: skip`).
         """
         self.client = client
         self.wallet = wallet
         self.priority_fee_manager = priority_fee_manager
         self.amount = amount
         self.slippage = slippage
+        self.block0_tax_bps = block0_tax_bps
         self.max_retries = max_retries
         self.extreme_fast_mode = extreme_fast_mode
         self.extreme_fast_token_amount = extreme_fast_token_amount
@@ -472,6 +497,16 @@ class PlatformAwareBuyer(Trader):
             Amount in whole quote units, or None if this quote is not configured
         """
         return self.quote_amounts.get(quote_mint)
+
+    def _block0_tax_fraction(self, token_info: TokenInfo, venue: object) -> float:
+        """The share of the spend a pump.fun curve buy may owe as block 0 tax."""
+        if (
+            self.block0_tax_bps is None
+            or token_info.platform != Platform.PUMP_FUN
+            or not isinstance(venue, CurveMarket)
+        ):
+            return 0.0
+        return self.block0_tax_bps() / 10_000
 
     async def execute(self, token_info: TokenInfo) -> TradeResult:
         """Execute buy operation using platform-specific implementations.
@@ -626,7 +661,10 @@ class PlatformAwareBuyer(Trader):
                 )
             else:
                 max_quote_amount_raw = int(
-                    quote_amount * quote_unit * (1 + self.slippage)
+                    quote_amount
+                    * quote_unit
+                    * (1 + self.slippage)
+                    * (1 + self._block0_tax_fraction(token_info, venue))
                 )
                 token_amount_raw = int(token_amount * 10**TOKEN_DECIMALS)
 
@@ -700,12 +738,18 @@ class PlatformAwareBuyer(Trader):
             if status is ConfirmationStatus.SUCCESS:
                 logger.info(f"Buy transaction confirmed: {tx_signature}")
 
+                parser = implementations.event_parser
                 deltas = await read_deltas(
                     self.client,
                     tx_signature,
                     self.wallet.pubkey,
                     token_info,
                     venue_account=quote_destination,
+                    block0_fee=(
+                        None
+                        if parser is None
+                        else lambda logs: parser.block0_fee_raw(logs, token_info.mint)
+                    ),
                 )
                 # The fill is what the venue took in, protocol fees left out:
                 # exits measure from it. What the wallet paid is in `deltas`.
@@ -713,6 +757,7 @@ class PlatformAwareBuyer(Trader):
                 if deltas is not None and deltas.tokens_raw > 0:
                     tokens_raw, quote_spent = deltas.tokens_raw, deltas.venue_quote_raw
                     log_deltas("Buy", token_info, deltas)
+                    log_block0_fee(token_info, deltas)
                 else:
                     deltas = None
 
