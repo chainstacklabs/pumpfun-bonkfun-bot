@@ -529,6 +529,20 @@ class EventParser(ABC):
         """
         return 0
 
+    def apply_creator_changes(
+        self,
+        token_info: TokenInfo,  # noqa: ARG002
+        instructions: Sequence[tuple[bytes, bytes, bytes]],  # noqa: ARG002
+        account_keys: Sequence[bytes],  # noqa: ARG002
+    ) -> None:
+        """Point `token_info` at the creator its creating transaction leaves.
+
+        For a listener that sees the transaction before it runs, so has its
+        top-level instructions and no logs. Each instruction is (program id,
+        data, account indexes into `account_keys`). Does nothing on a platform
+        where no other instruction moves the creator.
+        """
+
     @property
     @abstractmethod
     def platform(self) -> Platform:

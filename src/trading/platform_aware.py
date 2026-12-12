@@ -516,7 +516,62 @@ class PlatformAwareBuyer(Trader):
         it may have landed (a send that failed ambiguously, say on a read
         timeout, included). A pre-send skip (quote gate, unreadable curve) has
         none.
+
+        A pump.fun curve buy that reverted is sent once more when the curve now
+        names another creator: a fee-sharing setup can move it after the coin
+        was detected, and a buy built for the old one reverts with
+        ConstraintSeeds (2006) on `creator_vault`. A reverted buy moved nothing,
+        so sending again is safe.
         """
+        result = await self._execute_once(token_info)
+        if (
+            result.failure_reason is TradeFailureReason.REVERTED
+            and token_info.platform is Platform.PUMP_FUN
+            and await self._creator_moved(token_info, result)
+        ):
+            result = await self._execute_once(token_info)
+        return result
+
+    async def _creator_moved(
+        self, token_info: TokenInfo, reverted: TradeResult
+    ) -> bool:
+        """Whether the curve names another creator than the reverted buy used.
+
+        On True, `token_info` carries the curve's creator and creator vault.
+        False for a buy that went to the AMM pool, or when the curve cannot be
+        read within `curve_refresh_budget`.
+        """
+        curve = get_platform_implementations(
+            token_info.platform, self.client
+        ).curve_market
+        if reverted.venue != curve.name:
+            return False
+        try:
+            pool_state, _ = await _read_pool_state_with_retry(
+                curve.curve_manager,
+                curve.pool_address(token_info),
+                mint=token_info.mint,
+                budget_seconds=self.curve_refresh_budget,
+            )
+        except Exception as e:  # noqa: BLE001 - the revert stands
+            logger.warning(
+                f"Could not read {token_info.symbol}'s curve after the buy "
+                f"reverted: {e}"
+            )
+            return False
+        built_for = token_info.creator
+        _refresh_creator(token_info, pool_state, curve.address_provider)
+        if token_info.creator == built_for:
+            return False
+        logger.warning(
+            f"Buy of {token_info.symbol} reverted ({reverted.error_message}): it "
+            f"was built for creator {built_for}, and the curve now names "
+            f"{token_info.creator}. Sending it once more."
+        )
+        return True
+
+    async def _execute_once(self, token_info: TokenInfo) -> TradeResult:
+        """One attempt of `execute`: build, send and confirm a buy."""
         # Set once the buy is sent: from then on a failure is not "nothing
         # happened".
         tx_signature: Signature | None = None

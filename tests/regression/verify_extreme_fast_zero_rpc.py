@@ -92,7 +92,9 @@ class _StubClient:
     async def confirm_transaction_detailed(
         self, *_a: object, **_k: object
     ) -> ConfirmationStatus:
-        return ConfirmationStatus.REVERTED
+        # Not REVERTED: a reverted pump.fun buy reads the curve to see whether
+        # its creator moved, after the send these checks are about.
+        return ConfirmationStatus.UNCONFIRMED
 
     async def get_account_info(self, *_args: object, **_kwargs: object) -> None:
         self.reads += 1

@@ -272,6 +272,11 @@ can still log a `CreatePoolEvent`.
   goes stale and a `creator_vault` derived from it reverts `ConstraintSeeds`
   (2006). Every path that reads the curve before a buy or sell takes the creator
   from that read; only the zero-RPC `extreme_fast_mode` buy trades on the event's.
+  A move in the creating transaction itself is still caught: the log listeners
+  read `MigrateBondingCurveCreatorEvent`, and `shreds` sees the top-level
+  `create_fee_sharing_config` naming the mint. A move in a later transaction is
+  caught after the fact: a pump.fun curve buy that reverts re-reads the curve
+  and, when the creator changed, is sent once more for the new one.
 
 ## Block 0 tax
 
