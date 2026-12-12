@@ -21,6 +21,10 @@ moved:
      have landed.
   E. A revert on another platform, or of a buy sent to the AMM pool, reads no
      curve and is not sent again.
+  F. The resend keeps the creator the recovery read found, even when its own
+     pre-buy read comes from a node still showing the old one.
+  G. A recovery read slower than `curve_refresh_budget` leaves the revert
+     standing, though it would have shown the new creator.
 
 Usage:
     uv run tests/regression/verify_buy_creator_moved.py
@@ -84,15 +88,17 @@ class _Client:
 class _Curve:
     """Answers each read with the next creator given; None fails the read."""
 
-    def __init__(self, *creators: Pubkey | None) -> None:
+    def __init__(self, *creators: Pubkey | None, delay: float = 0.0) -> None:
         self.creators = list(creators)
         self.reads = 0
+        self.delay = delay
 
     async def get_pool_state(self, _pool, commitment=None) -> dict:  # noqa: ANN001, ARG002
         self.reads += 1
+        await asyncio.sleep(self.delay)
         creator = self.creators[min(self.reads, len(self.creators)) - 1]
         if creator is None:
-            raise ValueError("account not found")
+            raise ValueError("account not found")  # noqa: TRY003
         return {
             "price_per_token": PRICE,
             "quote_mint": WSOL_MINT,
@@ -272,6 +278,33 @@ def check_e_other_venue_or_platform() -> bool:
     return other_platform and pool
 
 
+def check_f_retry_keeps_creator() -> bool:
+    print("F: the resend keeps the moved creator over a stale pre-buy read.")
+    client = _Client(ConfirmationStatus.REVERTED, ConfirmationStatus.REVERTED)
+    coin = _coin()
+    # Regular path: pre-buy read, recovery read, then the resend's pre-buy read
+    # from a node that has not seen the move yet.
+    curve = _Curve(TRADER, NEW_CREATOR, TRADER)
+    asyncio.run(_buyer(client, curve, extreme_fast=False).execute(coin))
+    return _check(
+        "second send for the new creator's vault",
+        _vaults(client) == [_OLD_VAULT, _NEW_VAULT] and curve.reads == 3,  # noqa: PLR2004
+        f"{len(client.sent)} sends, {curve.reads} reads",
+    )
+
+
+def check_g_slow_recovery_read() -> bool:
+    print("G: a recovery read slower than the budget leaves the revert standing.")
+    client = _Client(ConfirmationStatus.REVERTED)
+    curve = _Curve(NEW_CREATOR, delay=0.2)
+    result = asyncio.run(_buyer(client, curve).execute(_coin()))
+    return _check(
+        "one send, revert returned",
+        len(client.sent) == 1 and result.tx_signature == "SIG1",
+        f"{len(client.sent)} sends",
+    )
+
+
 def main() -> int:
     results = [
         check_a_resent_for_new_creator(),
@@ -279,6 +312,8 @@ def main() -> int:
         check_c_unreadable_curve(),
         check_d_unconfirmed(),
         check_e_other_venue_or_platform(),
+        check_f_retry_keeps_creator(),
+        check_g_slow_recovery_read(),
     ]
     for ok in results:
         print("  PASS" if ok else "  FAIL")

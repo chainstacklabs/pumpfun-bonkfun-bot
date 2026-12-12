@@ -276,7 +276,9 @@ can still log a `CreatePoolEvent`.
   read `MigrateBondingCurveCreatorEvent`, and `shreds` sees the top-level
   `create_fee_sharing_config` naming the mint. A move in a later transaction is
   caught after the fact: a pump.fun curve buy that reverts re-reads the curve
-  and, when the creator changed, is sent once more for the new one.
+  and is sent once more, for the new creator, only when that read lands within
+  `trade.curve_refresh_budget` and names another creator. A read that fails, is
+  too slow, or still shows the old creator leaves the revert standing.
 
 ## Block 0 tax
 
@@ -301,7 +303,8 @@ the trader is the coin's tax-exempt creator.
   its user is not `tax_exempt_creator`. A bot can't know its landing slot in
   advance, so `trade.block0` chooses: `pay` (default) sends at once and
   raises the buy's `max_sol_cost` by the rate (`platforms/pumpfun/block0_tax.py`
-  reads it before trading and every minute after, never on the buy path), so
+  reads it before trading and every minute after, every 2 seconds while no
+  read has landed, never on the buy path), so
   the tax cannot make a buy revert `TooMuchSolRequired`; `skip` holds the buy
   until the node reports a slot past the creation slot, polling it for at most
   2 seconds. Release on a reading, never on elapsed time: slots often run

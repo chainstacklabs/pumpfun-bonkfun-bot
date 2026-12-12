@@ -40,7 +40,13 @@ no funds moved:
   F. `Block0TaxRate` reads the rate off the recorded Global, reads 0 off a
      Global from before the tax, keeps the last rate when a read fails, and
      answers `current()` with no RPC call; the trader keeps one only for a
-     pump.fun launch bot under `pay`.
+     pump.fun launch bot under `pay`. A rate never read stays None, apart
+     from a read 0; startup reads once without holding the bot up, and the
+     background refresh retries every `RETRY_SECONDS` until a read lands,
+     rather than once a minute.
+  H. A buy recovered after an unconfirmed send (`PositionManager._landed_buy`)
+     reads and logs its tax like one confirmed at once, so trades.log does not
+     record 0 for it.
   G. Under `pay`, a pump.fun curve buy's `max_sol_cost` makes room for the
      tax on top of slippage, in extreme fast mode and on the regular path, so
      a buy that lands in the creation slot is not refused for it; without a
@@ -452,17 +458,23 @@ def check_e_wait() -> bool:
 
 
 class _GlobalClient:
-    """Serves the recorded Global, or fails; counts calls."""
+    """Serves the recorded Global, or fails, the first `fail_first` reads too."""
 
-    def __init__(self, data: bytes | None) -> None:
+    def __init__(self, data: bytes | None, fail_first: int = 0) -> None:
         self.data = data
+        self.fail_first = fail_first
         self.calls = 0
 
     async def get_account_info(self, *_a: object, **_k: object) -> SimpleNamespace:
         self.calls += 1
-        if self.data is None:
+        if self.data is None or self.calls <= self.fail_first:
             raise RuntimeError("node unavailable")  # noqa: TRY003
         return SimpleNamespace(data=self.data)
+
+
+def _quick(rate: Block0TaxRate) -> Block0TaxRate:
+    rate.RETRY_SECONDS = 0.01
+    return rate
 
 
 async def _rate_problems() -> list[str]:
@@ -480,6 +492,35 @@ async def _rate_problems() -> list[str]:
     calls = client.calls
     if rate.current() != TAX_BPS or client.calls != calls:
         problems.append(f"after a failed read: {rate.current()}, calls {client.calls}")
+    rate.current()
+    if client.calls != calls:
+        problems.append("current() made an RPC call")
+    return problems + await _startup_problems(raw)
+
+
+async def _startup_problems(raw: bytes) -> list[str]:
+    problems = []
+    down = _GlobalClient(None)
+    rate = _quick(Block0TaxRate(down))
+    if await rate.read_at_startup() is not None or rate.bps is not None:
+        problems.append(f"a node that never answers read as {rate.bps}")
+    if down.calls != 1 or rate.current() != 0:
+        problems.append(f"startup read {down.calls} times, current {rate.current()}")
+    zero = _quick(Block0TaxRate(_GlobalClient(raw[:GLOBAL_TAX_OFFSET])))
+    if await zero.read_at_startup() != 0 or zero.bps != 0:
+        problems.append(f"a zero rate read as {zero.bps}, not 0")
+    late = _GlobalClient(raw, fail_first=2)
+    rate = _quick(Block0TaxRate(late))
+    await rate.read_at_startup()
+    rate.start()
+    try:
+        await asyncio.sleep(0.2)
+    finally:
+        rate.cancel()
+    if rate.bps != TAX_BPS:
+        problems.append(
+            f"unread after startup, the refresh waited a full {rate.REFRESH_SECONDS:g}s"
+        )
     return problems
 
 
@@ -615,6 +656,75 @@ def check_g_cost_cap() -> bool:
     return all(results)
 
 
+class _RecoveredChain:
+    """Reads the recorded taxed buy back, as `get_trade_deltas` does."""
+
+    def __init__(self, trade: dict, mint: str) -> None:
+        self.trade, self.mint = trade, mint
+
+    async def get_trade_deltas(self, *_a: object, block0_fee=None, **_k: object):  # noqa: ANN001, ANN202
+        return read_trade_deltas(
+            self.trade["transaction"],
+            Pubkey.from_string(self.trade["wallet"]),
+            Pubkey.from_string(self.mint),
+            WSOL_MINT,
+            block0_fee=block0_fee,
+        )
+
+
+def check_h_recovered_buy() -> bool:
+    print("H: a buy recovered after an unconfirmed send reads its tax too.")
+    from trading.position_manager import PositionManager  # noqa: PLC0415
+
+    fx = _fixture()
+    taxed = fx["trades"][0]
+    mint = fx["curve"]["mint"]
+    manager = PositionManager.__new__(PositionManager)
+    manager.solana_client = _RecoveredChain(taxed, mint)
+    manager.wallet = SimpleNamespace(pubkey=Pubkey.from_string(taxed["wallet"]))
+    manager.platform_implementations = SimpleNamespace(
+        event_parser=PumpFunEventParser(_idl())
+    )
+
+    async def held(*_a: object) -> int:
+        return 10**15
+
+    manager._held_raw = held  # noqa: SLF001
+    coin = TokenInfo(
+        name="T",
+        symbol="T",
+        uri="",
+        mint=Pubkey.from_string(mint),
+        platform=Platform.PUMP_FUN,
+        quote_mint=WSOL_MINT,
+    )
+    lines = _Capture()
+    platform_aware.logger.addHandler(lines)
+    try:
+        result = asyncio.run(
+            manager._landed_buy(  # noqa: SLF001
+                coin,
+                SimpleNamespace(tx_signature="SIG"),
+                SimpleNamespace(quote_destination=None, spend_raw=None),
+                "T",
+                None,
+            )
+        )
+    finally:
+        platform_aware.logger.removeHandler(lines)
+    want = taxed["sol_amount"] * TAX_BPS // 10_000
+    got = (
+        None
+        if result is None or result.deltas is None
+        else result.deltas.block0_fee_raw
+    )
+    logged = any("paid the block 0 tax" in line for line in lines.lines)
+    return _report(
+        ([] if got == want else [f"recovered buy read a tax of {got}, want {want}"])
+        + ([] if logged else ["no tax line for the recovered buy"])
+    )
+
+
 def main() -> int:
     results = [
         check_a_layouts(),
@@ -624,6 +734,7 @@ def main() -> int:
         check_e_wait(),
         check_f_rate(),
         check_g_cost_cap(),
+        check_h_recovered_buy(),
     ]
     for ok in results:
         print("  PASS" if ok else "  FAIL")

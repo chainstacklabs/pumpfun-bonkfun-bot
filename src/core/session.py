@@ -64,6 +64,7 @@ class Session:
     #: Of those, the ones whose fee could not be read, left out of the sum.
     untraded_fees_unread: int = 0
     _fee_signatures: set[str] = field(default_factory=set, repr=False)
+    _unread: set[str] = field(default_factory=set, repr=False)
     #: Transactions signed this session; only their fees are this session's.
     _signed: set[str] = field(default_factory=set, repr=False)
 
@@ -134,8 +135,17 @@ class Session:
         self.untraded_transactions += 1
         if lamports is None:
             self.untraded_fees_unread += 1
+            self._unread.add(signature)
         else:
             self.untraded_fees_sol += lamports / quote_units_per_token(WSOL_MINT)
+
+    def settle_fee(self, signature: str, lamports: int | None) -> None:
+        """Fill in a fee `add_fee` counted as unread; nothing for any other."""
+        if lamports is None or signature not in self._unread:
+            return
+        self._unread.discard(signature)
+        self.untraded_fees_unread -= 1
+        self.untraded_fees_sol += lamports / quote_units_per_token(WSOL_MINT)
 
     def add_close(self, lamports: int | None) -> None:
         """Count a token account closed; `lamports` it held, None when unknown."""

@@ -494,7 +494,7 @@ class UniversalTrader:
         await self._resolve_quote_token_programs()
         await self._read_balance()
         if self.block0_tax is not None:
-            await self.block0_tax.read()
+            await self.block0_tax.read_at_startup()
             self.block0_tax.start()
 
     def _check_balance(self, *, recheck: bool = False) -> None:

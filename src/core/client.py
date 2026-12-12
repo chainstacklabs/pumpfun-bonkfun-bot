@@ -229,6 +229,12 @@ def _revert_text(
     return f"{err}" + (f" ({detail})" if detail else "")
 
 
+def _fee_lamports(transaction: dict | None) -> int | None:
+    """The fee a `getTransaction` result shows; None when it shows none."""
+    fee = ((transaction or {}).get("meta") or {}).get("fee")
+    return fee if isinstance(fee, int) else None
+
+
 def _confirmed_error(response: object) -> object | None:
     """The `err` of the signature status that ended a confirmation wait.
 
@@ -387,6 +393,7 @@ class SolanaClient:
         self._rate_limiter = TokenBucketRateLimiter(max_rps=max_rps)
         self._session: aiohttp.ClientSession | None = None
         self._session_lock = asyncio.Lock()
+        self._fee_reads: set[asyncio.Task] = set()
 
     async def start_blockhash_updater(self, interval: float = 5.0):
         """Start background task to update recent blockhash."""
@@ -435,6 +442,12 @@ class SolanaClient:
 
     async def close(self):
         """Close the client connection and stop the blockhash updater."""
+        # A fee still being read gets as long as one read may take; one that
+        # has not landed by then stays counted as unread.
+        if self._fee_reads:
+            await asyncio.wait(set(self._fee_reads), timeout=REVERT_NAME_BUDGET)
+        for task in self._fee_reads:
+            task.cancel()
         if self._blockhash_updater_task:
             self._blockhash_updater_task.cancel()
             try:
@@ -885,7 +898,7 @@ class SolanaClient:
                     )
                 )
             else:
-                await self.record_untraded_fee(str(signature))
+                self.record_untraded_fee(str(signature))
             return ConfirmationStatus.REVERTED, slot
         return ConfirmationStatus.SUCCESS, slot
 
@@ -991,7 +1004,7 @@ class SolanaClient:
 
         tx_err = result.get("meta", {}).get("err")
         if tx_err:
-            await self.record_untraded_fee(signature, result)
+            self.record_untraded_fee(signature, result)
             error = _revert_text(tx_err, transaction=result)
             self._report_revert(signature, error, on_revert)
             return ConfirmationStatus.REVERTED
@@ -1017,31 +1030,41 @@ class SolanaClient:
                 logger.warning(
                     f"Could not read {signature[:16]}... to name its error: {e!r}"
                 )
-        await self.record_untraded_fee(signature, transaction)
+        self.record_untraded_fee(signature, transaction)
         return _revert_text(err, transaction=transaction, venue=venue)
 
-    async def record_untraded_fee(
+    def record_untraded_fee(
         self, signature: str, transaction: dict | None = None
     ) -> None:
         """Count a landed transaction's fee in the session when no trade row will.
 
         For a revert, a burn or an account close: a trade row carries its own
-        fee. Only a transaction this session signed counts, once; its
-        `getTransaction` result is read, bounded by `REVERT_NAME_BUDGET`, unless
-        `transaction` is it. An unreadable fee is counted as unread.
+        fee. Only a transaction this session signed counts, once. Never waits:
+        without `transaction`, its `getTransaction` result, the fee counts as
+        unread now and is read in the background, bounded by
+        `REVERT_NAME_BUDGET`; one not read by the time the session is reported
+        stays unread.
         """
         tally = session.current()
         if not tally.wants_fee(signature):
             return
-        if transaction is None:
-            try:
-                transaction = await self._get_transaction_result(
-                    signature, budget_seconds=REVERT_NAME_BUDGET
-                )
-            except Exception as e:  # noqa: BLE001 - the fee is bookkeeping
-                logger.debug(f"Could not read the fee of {signature[:16]}...: {e!r}")
-        fee = ((transaction or {}).get("meta") or {}).get("fee")
-        tally.add_fee(signature, fee if isinstance(fee, int) else None)
+        if transaction is not None:
+            tally.add_fee(signature, _fee_lamports(transaction))
+            return
+        tally.add_fee(signature, None)
+        task = asyncio.create_task(self._read_fee(tally, signature))
+        self._fee_reads.add(task)
+        task.add_done_callback(self._fee_reads.discard)
+
+    async def _read_fee(self, tally: session.Session, signature: str) -> None:
+        try:
+            transaction = await self._get_transaction_result(
+                signature, budget_seconds=REVERT_NAME_BUDGET
+            )
+        except Exception as e:  # noqa: BLE001 - the fee stays unread
+            logger.debug(f"Could not read the fee of {signature[:16]}...: {e!r}")
+            return
+        tally.settle_fee(signature, _fee_lamports(transaction))
 
     @staticmethod
     def _report_revert(

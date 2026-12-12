@@ -23,12 +23,15 @@ def block0_tax_bps(global_data: bytes) -> int:
 class Block0TaxRate:
     """The current block 0 tax rate, for sizing buys without an RPC call.
 
-    `read` once before trading, then `start` refreshes it every
-    `REFRESH_SECONDS`. pump.fun changes the rate without notice, and its docs
-    have shown a different rate from the chain's, so it is never hardcoded.
+    `read_at_startup` before trading, then `start` refreshes it every
+    `REFRESH_SECONDS`, or every `RETRY_SECONDS` while no read has landed: until
+    one does, `current()` is 0 and a buy gets no room for the tax. pump.fun
+    changes the rate without notice, and its docs have shown a different rate
+    from the chain's, so it is never hardcoded.
     """
 
     REFRESH_SECONDS = 60.0
+    RETRY_SECONDS = 2.0
 
     def __init__(self, client: SolanaClient) -> None:
         self._client = client
@@ -55,6 +58,19 @@ class Block0TaxRate:
         self.bps = bps
         return bps
 
+    async def read_at_startup(self) -> int | None:
+        """Read the rate once, saying so when it fails; None until one lands.
+
+        Not retried here, which would hold up the bot's start: `start` retries
+        every `RETRY_SECONDS` until a read lands.
+        """
+        if await self.read() is None:
+            logger.warning(
+                "No block 0 tax rate read yet: buys get no room for the tax "
+                f"until one lands; retrying every {self.RETRY_SECONDS:g}s"
+            )
+        return self.bps
+
     def start(self) -> None:
         """Refresh in the background; a second call does nothing."""
         if self._task is None or self._task.done():
@@ -67,5 +83,7 @@ class Block0TaxRate:
 
     async def _run(self) -> None:
         while True:
-            await asyncio.sleep(self.REFRESH_SECONDS)
+            await asyncio.sleep(
+                self.REFRESH_SECONDS if self.bps is not None else self.RETRY_SECONDS
+            )
             await self.read()

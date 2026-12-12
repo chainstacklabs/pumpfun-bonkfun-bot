@@ -529,7 +529,7 @@ class PlatformAwareBuyer(Trader):
             and token_info.platform is Platform.PUMP_FUN
             and await self._creator_moved(token_info, result)
         ):
-            result = await self._execute_once(token_info)
+            result = await self._execute_once(token_info, creator_known=True)
         return result
 
     async def _creator_moved(
@@ -539,7 +539,7 @@ class PlatformAwareBuyer(Trader):
 
         On True, `token_info` carries the curve's creator and creator vault.
         False for a buy that went to the AMM pool, or when the curve cannot be
-        read within `curve_refresh_budget`.
+        read within `curve_refresh_budget`, a slow answer included.
         """
         curve = get_platform_implementations(
             token_info.platform, self.client
@@ -547,12 +547,15 @@ class PlatformAwareBuyer(Trader):
         if reverted.venue != curve.name:
             return False
         try:
-            pool_state, _ = await _read_pool_state_with_retry(
-                curve.curve_manager,
-                curve.pool_address(token_info),
-                mint=token_info.mint,
-                budget_seconds=self.curve_refresh_budget,
-            )
+            # The retry's own budget only bounds failed reads; a slow answer
+            # would send the buy again later than the budget allows.
+            async with asyncio.timeout(self.curve_refresh_budget):
+                pool_state, _ = await _read_pool_state_with_retry(
+                    curve.curve_manager,
+                    curve.pool_address(token_info),
+                    mint=token_info.mint,
+                    budget_seconds=self.curve_refresh_budget,
+                )
         except Exception as e:  # noqa: BLE001 - the revert stands
             logger.warning(
                 f"Could not read {token_info.symbol}'s curve after the buy "
@@ -570,8 +573,15 @@ class PlatformAwareBuyer(Trader):
         )
         return True
 
-    async def _execute_once(self, token_info: TokenInfo) -> TradeResult:
-        """One attempt of `execute`: build, send and confirm a buy."""
+    async def _execute_once(
+        self, token_info: TokenInfo, *, creator_known: bool = False
+    ) -> TradeResult:
+        """One attempt of `execute`: build, send and confirm a buy.
+
+        `creator_known` keeps `token_info`'s creator over the pre-buy curve
+        read's: that read can come from a node behind the one that showed the
+        creator move, and would build the buy for the old creator again.
+        """
         # Set once the buy is sent: from then on a failure is not "nothing
         # happened".
         tx_signature: Signature | None = None
@@ -600,7 +610,9 @@ class PlatformAwareBuyer(Trader):
                 # sits between detection and submission. Otherwise refresh or
                 # skip.
                 if not self._can_skip_refresh(token_info):
-                    skip_reason = await self._refresh_curve_state(token_info, curve)
+                    skip_reason = await self._refresh_curve_state(
+                        token_info, curve, creator_known=creator_known
+                    )
                     if skip_reason is not None:
                         return TradeResult(
                             success=False,
@@ -623,7 +635,8 @@ class PlatformAwareBuyer(Trader):
                     "is_cashback_coin", token_info.is_cashback_coin
                 )
                 quote_mint = _refresh_quote_mint(token_info, pool_state)
-                _refresh_creator(token_info, pool_state, address_provider)
+                if not creator_known:
+                    _refresh_creator(token_info, pool_state, address_provider)
 
             # A quote asset with no configured amount cannot be traded: spending
             # `amount` of it would be a different order of magnitude.
@@ -1038,7 +1051,7 @@ class PlatformAwareBuyer(Trader):
         )
 
     async def _refresh_curve_state(
-        self, token_info: TokenInfo, curve: CurveMarket
+        self, token_info: TokenInfo, curve: CurveMarket, *, creator_known: bool = False
     ) -> str | None:
         """Refresh mayhem/cashback/creator/quote_mint/token program from chain.
 
@@ -1050,6 +1063,7 @@ class PlatformAwareBuyer(Trader):
 
         Args:
             token_info: Token information, mutated in place on success
+            creator_known: Keep `token_info`'s creator, as in `_execute_once`
 
         Returns:
             None on success; on failure a reason to skip the buy, since a buy
@@ -1090,7 +1104,8 @@ class PlatformAwareBuyer(Trader):
         token_info.transfer_fee_bps = pool_state.get(
             "transfer_fee_bps", token_info.transfer_fee_bps
         )
-        _refresh_creator(token_info, pool_state, address_provider)
+        if not creator_known:
+            _refresh_creator(token_info, pool_state, address_provider)
         self._apply_token_program(token_info, fresh_token_program, address_provider)
         return None
 

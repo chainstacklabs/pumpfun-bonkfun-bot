@@ -25,10 +25,11 @@ temporary folder:
   G. Fees no trade row carries count too: a transaction the client signed
      that reverts, whichever confirmation path saw it, and a burn or account
      close that landed. Each counts once, however often it is checked; a
-     revert already read to name its error is not read again; one signed in an
-     earlier run, resolved now, does not count; an unreadable fee is counted
-     as unread and left out of the sum. The summary's network fees include
-     them and say how much of it they are.
+     revert already read to name its error is not read again, and one that
+     was not is read in the background, counted as unread until then, so no
+     caller waits on it, and closing the client lets such a read land first; one signed in an earlier run, resolved now, does not
+     count; an unreadable fee stays unread and out of the sum. The summary's
+     network fees include them and say how much of it they are.
 
 Usage:
     uv run tests/regression/verify_session_summary.py
@@ -43,6 +44,7 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -235,7 +237,7 @@ class _CloseClient:
     async def confirm_transaction(self, *_a: object, **_k: object) -> bool:
         return True
 
-    async def record_untraded_fee(self, signature: str) -> None:
+    def record_untraded_fee(self, signature: str) -> None:
         session.current().add_fee(signature, 5_000)
 
 
@@ -261,12 +263,15 @@ def check_d_closes() -> bool:
 class _Rpc:
     """A client's RPC answers: a reverted transaction per signature, or none."""
 
-    def __init__(self, fees: dict[str, int | None]) -> None:
+    def __init__(self, fees: dict[str, int | None], slow: str = "") -> None:
         self.fees = fees
+        self.slow = slow
         self.reads: list[str] = []
 
     async def get_transaction(self, signature: str, **_k: object) -> dict | None:
         self.reads.append(signature)
+        if signature == self.slow:
+            await asyncio.sleep(SLOW_READ)
         fee = self.fees.get(signature)
         if fee is None:
             return None
@@ -284,8 +289,15 @@ class _Rpc:
         }
 
 
+SLOW_READ = 0.3
+
+
 def _client(rpc: _Rpc) -> SolanaClient:
     client = SolanaClient.__new__(SolanaClient)
+    client._fee_reads = set()  # noqa: SLF001
+    client._blockhash_updater_task = None  # noqa: SLF001
+    client._client = None  # noqa: SLF001
+    client._session = None  # noqa: SLF001
     client._get_transaction_result = rpc.get_transaction  # noqa: SLF001
     client.post_rpc = rpc.status
     return client
@@ -328,25 +340,42 @@ def _revert_problems() -> list[str]:
     named, status, unread, earlier = "named", "status", "unread", "earlier"
     for signature in (named, status, unread):
         tally.note_signed(signature)
-    rpc = _Rpc({signed: 7_000, named: 11_000, status: 13_000, earlier: 17_000})
+    rpc = _Rpc(
+        {signed: 7_000, named: 11_000, status: 13_000, earlier: 17_000}, slow=status
+    )
     client = _client(rpc)
 
     reads_to_name: list[int] = []
+    waited: list[float] = []
+    unread_meanwhile: list[int] = []
 
     async def run() -> None:
         # The status path, its error named from the transaction it read.
-        await client._name_status_revert(named, {"Custom": 2006}, None)  # noqa: SLF001
+        await client._name_status_revert(  # noqa: SLF001
+            named, {"InstructionError": [0, {"Custom": 2006}]}, None
+        )
         reads_to_name.append(rpc.reads.count(named))
         # Seen again by a later check: counted once.
         await client.verify_transaction_status(named, on_revert=lambda _e: None)
         await client.verify_transaction_status(signed, on_revert=lambda _e: None)
+        # A revert seen with no transaction read: its fee is read in the
+        # background, so the slow read holds nothing up.
+        started = monotonic()
         await client.get_signature_outcome(status)
-        await client.record_untraded_fee(unread)
+        waited.append(monotonic() - started)
+        unread_meanwhile.append(tally.untraded_fees_unread)
+        client.record_untraded_fee(unread)
         await client.get_signature_outcome(earlier)
+        # Shutdown closes the client: a fee still being read lands first.
+        await client.close()
 
     asyncio.run(run())
     if reads_to_name != [1]:
         problems.append(f"naming a revert and counting its fee read it {reads_to_name}")
+    if waited[0] >= SLOW_READ:
+        problems.append(f"a revert check waited {waited[0]:.2f}s for its fee read")
+    if unread_meanwhile != [1]:
+        problems.append(f"a fee being read counted {unread_meanwhile}, want unread")
     if earlier in rpc.reads:
         problems.append("read the fee of a transaction signed in an earlier run")
     want = (7_000 + 11_000 + 13_000) / SOL
@@ -356,6 +385,12 @@ def _revert_problems() -> list[str]:
             f"counted {got[0]} ({got[1]} unread), {tally.untraded_fees_sol} SOL; "
             f"want 4 (1 unread), {want}"
         )
+    return problems + _summary_problems(tally, want)
+
+
+def _summary_problems(tally: session.Session, want: float) -> list[str]:
+    """The costs line and sessions.log include the untraded fees."""
+    problems = []
     tally.network_fees_sol = 2 / SOL
     line = next(
         x for x in tally.lines(held=0, pending=0) if x.startswith("Session costs")
