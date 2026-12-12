@@ -10,8 +10,8 @@ logger = get_logger(__name__)
 
 #: Seconds per slot the cluster targets; real slots run a little longer.
 SLOT_SECONDS = 0.2
-#: Seconds between checks while waiting for a slot to pass.
-_POLL_SECONDS = 0.02
+#: Seconds between node reads while waiting for a slot to pass.
+WAIT_POLL_SECONDS = 0.05
 
 
 class SlotClock:
@@ -89,23 +89,43 @@ class SlotClock:
         return max(estimates) if estimates else None
 
     async def wait_past(self, slot: int | None, budget: float) -> bool:
-        """Wait until the cluster has moved past `slot`, at most `budget` seconds.
+        """Wait until a slot reading proves `slot` is over, at most `budget` seconds.
+
+        Releases on a reading, never on elapsed time: slots often run longer
+        than `SLOT_SECONDS`, so an estimate releases while the slot is still
+        open. Any slot the node or the stream reported is one the cluster has
+        reached, so a reading past `slot` is proof. Reads the node's processed
+        slot every `WAIT_POLL_SECONDS` while it waits.
 
         Returns:
-            True once the newest slot is past `slot`. False when `slot` is
-            None, which waits one slot, or when `budget` ran out first.
+            True once a reading is past `slot`. False when `slot` is None,
+            which waits one slot, or when `budget` ran out first.
         """
         if slot is None:
             await asyncio.sleep(SLOT_SECONDS)
             return False
         deadline = monotonic() + budget
         while True:
-            current = self.current()
-            if current is not None and current > slot:
+            if self._newest_reading() > slot:
                 return True
-            if monotonic() >= deadline:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
                 return False
-            await asyncio.sleep(min(_POLL_SECONDS, max(0.0, deadline - monotonic())))
+            try:
+                read = await asyncio.wait_for(self._client.get_slot(), remaining)
+            except Exception:  # noqa: BLE001 - the budget bounds the retries
+                read = None
+            if read is not None:
+                self._readings["node"] = (read, monotonic())
+                if read > slot:
+                    return True
+            await asyncio.sleep(
+                min(WAIT_POLL_SECONDS, max(0.0, deadline - monotonic()))
+            )
+
+    def _newest_reading(self) -> int:
+        """The newest slot any source reported, however old; -1 with none."""
+        return max((reading for reading, _ in self._readings.values()), default=-1)
 
     def age(self, slot: int | None) -> float | None:
         """Seconds since `slot`, at `SLOT_SECONDS` a slot.

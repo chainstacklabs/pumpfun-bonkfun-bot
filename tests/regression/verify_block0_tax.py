@@ -29,9 +29,12 @@ no funds moved:
      the trader keeps its own slot clock, under `pay` none, so the zero-RPC
      buy path is untouched; neither makes age count from the chain, and a
      trader built without `__init__` is on `pay`.
-  E. `SlotClock.wait_past` returns as soon as the estimated slot passes the
-     creation slot, gives up after its budget when no reading moves past it,
-     and waits one slot for an unknown slot, with no RPC call of its own.
+  E. `SlotClock.wait_past` releases only on a slot reading past the creation
+     slot, polling the node while it waits: never on elapsed time, which
+     released live while the node still showed the creation slot. A later slot
+     already seen releases it with no read; a failing node or one stuck on the
+     creation slot runs out the budget without raising; an unknown slot waits
+     one slot.
      Shutdown cancels the clock and the tax-rate refresh without awaiting
      either, so a second Ctrl+C cannot skip closing positions and cleanup.
   F. `Block0TaxRate` reads the rate off the recorded Global, reads 0 off a
@@ -70,12 +73,15 @@ from solders.pubkey import Pubkey  # noqa: E402
 
 import config_loader  # noqa: E402
 from core import slot_clock as slot_clock_module  # noqa: E402
-from core.pubkeys import WSOL_MINT  # noqa: E402
+from core.pubkeys import WSOL_MINT, SystemAddresses  # noqa: E402
 from core.slot_clock import SLOT_SECONDS, SlotClock  # noqa: E402
 from core.trade_deltas import TradeDeltas, read_trade_deltas  # noqa: E402
-from interfaces.core import EventParser, Platform, TokenInfo  # noqa: E402
-from core.pubkeys import SystemAddresses  # noqa: E402
-from interfaces.core import ConfirmationStatus  # noqa: E402
+from interfaces.core import (  # noqa: E402
+    ConfirmationStatus,
+    EventParser,
+    Platform,
+    TokenInfo,
+)
 from platforms import PlatformImplementations  # noqa: E402
 from platforms.pumpfun.address_provider import (  # noqa: E402
     PumpFunAddresses,
@@ -83,8 +89,10 @@ from platforms.pumpfun.address_provider import (  # noqa: E402
 )
 from platforms.pumpfun.block0_tax import Block0TaxRate, block0_tax_bps  # noqa: E402
 from platforms.pumpfun.curve_manager import decode_bonding_curve  # noqa: E402
-from platforms.pumpfun.instruction_builder import PumpFunInstructionBuilder  # noqa: E402
 from platforms.pumpfun.event_parser import PumpFunEventParser  # noqa: E402
+from platforms.pumpfun.instruction_builder import (  # noqa: E402
+    PumpFunInstructionBuilder,
+)
 from trading import platform_aware  # noqa: E402
 from trading.settings import TraderSettings  # noqa: E402
 from utils.idl_manager import get_idl_manager  # noqa: E402
@@ -349,52 +357,67 @@ def _trader_problems() -> list[str]:
 
 
 def check_d_config() -> bool:
-    print("D: trade.block0 is validated, defaults to pay, and skip runs a clock.")
+    print("D: trade.block0 is validated, defaults to pay, and skip keeps a clock.")
     return _report(_config_problems() + _trader_problems())
 
 
 class _Client:
-    """Fails any RPC call: waiting must not make one."""
+    """Answers `get_slot` from `slots`, the last one repeating; can fail."""
 
-    def __init__(self) -> None:
+    def __init__(self, *slots: int, fail: bool = False) -> None:
+        self.slots = list(slots)
+        self.fail = fail
         self.calls = 0
 
     async def get_slot(self) -> int:
         self.calls += 1
-        raise RuntimeError("no RPC expected")  # noqa: TRY003
+        if self.fail or not self.slots:
+            raise RuntimeError("node unavailable")  # noqa: TRY003
+        return self.slots.pop(0) if len(self.slots) > 1 else self.slots[0]
+
+
+async def _timed(clock: SlotClock, slot: int | None, budget: float) -> tuple:
+    start = monotonic()
+    passed = await clock.wait_past(slot, budget=budget)
+    return passed, monotonic() - start
 
 
 async def _wait_problems() -> list[str]:
     problems = []
-    client = _Client()
     created = 5_000
 
-    clock = SlotClock(client)
-    clock._readings["stream"] = (created, slot_clock_module.monotonic())  # noqa: SLF001
-    start = monotonic()
-    passed = await clock.wait_past(created, budget=2.0)
-    took = monotonic() - start
-    if not passed or not SLOT_SECONDS * 0.8 <= took < SLOT_SECONDS + 0.2:
-        problems.append(f"one slot later: passed={passed} after {took:.3f}s")
+    # The node shows the creation slot twice, then the next one: release on
+    # the third read, not on elapsed time.
+    reads = (created, created, created + 1)
+    node = _Client(*reads)
+    passed, took = await _timed(SlotClock(node), created, 2.0)
+    if not passed or node.calls != len(reads):
+        problems.append(f"release on the read past it: {passed}, {node.calls} reads")
 
-    stale = SlotClock(client)
-    stale._readings["node"] = (  # noqa: SLF001
-        created,
-        slot_clock_module.monotonic() - SlotClock.STALE_SECONDS - 1,
-    )
-    start = monotonic()
-    passed = await stale.wait_past(created, budget=STALE_BUDGET)
-    took = monotonic() - start
+    # A reading long ago at the creation slot: an estimate would say many slots
+    # have passed. Without a read past it, the wait must not release.
+    old = SlotClock(_Client(created))
+    old._readings["stream"] = (created, slot_clock_module.monotonic() - 30)  # noqa: SLF001
+    passed, took = await _timed(old, created, STALE_BUDGET)
     if passed or not STALE_BUDGET * 0.9 <= took < STALE_BUDGET + STALE_TOLERANCE:
-        problems.append(f"no fresh reading: passed={passed} after {took:.3f}s")
+        problems.append(f"elapsed time alone released it: {passed} after {took:.3f}s")
 
-    start = monotonic()
-    passed = await clock.wait_past(None, budget=2.0)
-    took = monotonic() - start
+    # A later slot already seen is proof: no read needed.
+    seen = _Client(fail=True)
+    clock = SlotClock(seen)
+    clock.observe(created + 3)
+    passed, took = await _timed(clock, created, 2.0)
+    if not passed or seen.calls:
+        problems.append(f"a later slot already seen: {passed}, {seen.calls} reads")
+
+    # A failing node: bounded by the budget, no exception.
+    passed, took = await _timed(SlotClock(_Client(fail=True)), created, STALE_BUDGET)
+    if passed or not STALE_BUDGET * 0.9 <= took < STALE_BUDGET + STALE_TOLERANCE:
+        problems.append(f"failing node: {passed} after {took:.3f}s")
+
+    passed, took = await _timed(SlotClock(_Client(fail=True)), None, 2.0)
     if passed or not SLOT_SECONDS * 0.9 <= took < SLOT_SECONDS + 0.2:
         problems.append(f"unknown slot: passed={passed} after {took:.3f}s")
-    if client.calls:
-        problems.append(f"{client.calls} RPC calls while waiting")
     return problems
 
 
@@ -404,7 +427,7 @@ async def _cancel_problems() -> list[str]:
     from trading import universal_trader  # noqa: PLC0415
 
     problems = []
-    clock = SlotClock(_Client())
+    clock = SlotClock(_Client(fail=True))
     rate = Block0TaxRate(_GlobalClient(None))
     clock.start()
     rate.start()
@@ -424,7 +447,7 @@ async def _cancel_problems() -> list[str]:
 
 
 def check_e_wait() -> bool:
-    print("E: skip waits for the creation slot to pass, bounded, with no RPC.")
+    print("E: skip releases only on a slot reading past the creation slot.")
     return _report(asyncio.run(_wait_problems()) + asyncio.run(_cancel_problems()))
 
 

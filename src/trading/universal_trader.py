@@ -461,17 +461,15 @@ class UniversalTrader:
     async def _wait_past_creation_slot(self, token_info: TokenInfo) -> None:
         """Under `trade.block0: skip`, hold the buy until the creation slot is over.
 
-        Best effort: the slot is the bot's estimate, so a buy can still land in
-        the creation slot and pay the tax. The create counts as seen now, so a
-        listener that reports it late makes the wait longer, never shorter. A
-        coin with no known creation slot waits one slot. Reads nothing over RPC
-        on this path; the clock reads the node in the background.
+        Releases once the node reports a later slot, which proves the creation
+        slot is over; it polls the node's slot while it waits. A coin with no
+        known creation slot waits one slot, and one whose slot the node never
+        shows passing within the budget is bought anyway: both can still land
+        in the creation slot and pay the tax.
         """
         clock = self.block0_clock
         if clock is None:
             return
-        clock.start()
-        clock.observe(token_info.creation_slot)
         if await clock.wait_past(token_info.creation_slot, self.BLOCK0_WAIT_BUDGET):
             return
         if token_info.creation_slot is not None:

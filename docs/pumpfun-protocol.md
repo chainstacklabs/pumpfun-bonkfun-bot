@@ -298,9 +298,11 @@ the trader is the coin's tax-exempt creator.
   raises the buy's `max_sol_cost` by the rate (`platforms/pumpfun/block0_tax.py`
   reads it before trading and every minute after, never on the buy path), so
   the tax cannot make a buy revert `TooMuchSolRequired`; `skip` holds the buy
-  until the bot's slot clock estimates the creation slot has passed, for at
-  most 2 seconds. It is best effort: the estimate can be early, and a buy sent
-  when the wait gives up can still land in the creation slot and pay the tax.
+  until the node reports a slot past the creation slot, polling it for at most
+  2 seconds. Release on a reading, never on elapsed time: slots often run
+  longer than their 200 ms target, and a timed wait releases while the
+  creation slot is still open. A buy sent when the wait gives up can still
+  land in the creation slot and pay the tax.
 - `TradeEvent` carries `shareholders: vec<Shareholder>` before its trailing
   fields; a decoder without `vec` support misreads everything after it,
   `block0_fee` included.
