@@ -528,7 +528,8 @@ class PlatformAwareBuyer(Trader):
         names another creator: a fee-sharing setup can move it after the coin
         was detected, and a buy built for the old one reverts with
         ConstraintSeeds (2006) on `creator_vault`. A reverted buy moved nothing,
-        so sending again is safe.
+        so sending again is safe. A resend that sends nothing (its own curve
+        read failed, say) leaves the first buy's revert as the outcome.
         """
         result = await self._execute_once(token_info)
         if (
@@ -536,7 +537,14 @@ class PlatformAwareBuyer(Trader):
             and token_info.platform is Platform.PUMP_FUN
             and await self._creator_moved(token_info, result)
         ):
-            result = await self._execute_once(token_info, creator_known=True)
+            retry = await self._execute_once(token_info, creator_known=True)
+            if retry.tx_signature is None:
+                # Nothing went out: the first buy's revert is still the outcome.
+                logger.warning(
+                    f"Not resending the {token_info.symbol} buy: {retry.error_message}"
+                )
+                return result
+            result = retry
         return result
 
     async def _creator_moved(

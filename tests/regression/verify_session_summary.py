@@ -27,8 +27,10 @@ temporary folder:
      close that landed. Each counts once, however often it is checked; a
      revert already read to name its error is not read again, and one that
      was not is read in the background, counted as unread until then, so no
-     caller waits on it, and closing the client lets such a read land first; one signed in an earlier run, resolved now, does not
-     count; an unreadable fee stays unread and out of the sum. The summary's
+     caller waits on it, and closing the client lets such a read land first;
+     a later check that reads one still unread fills it in. One signed in an
+     earlier run, resolved now, does not count; an unreadable fee stays unread
+     and out of the sum. The summary's
      network fees include them and say how much of it they are.
 
 Usage:
@@ -434,9 +436,34 @@ def _close_problems() -> list[str]:
     return problems
 
 
+def _settle_problems() -> list[str]:
+    """A fee left unread is filled in by a later check that reads it."""
+    session.start("bot-ten")
+    tally = session.current()
+    tally.note_signed("late")
+    rpc = _Rpc({})
+    client = _client(rpc)
+
+    async def run() -> None:
+        client.record_untraded_fee("late")
+        await client.close()
+        rpc.fees["late"] = 19_000
+        for _ in range(2):
+            await client.verify_transaction_status("late", on_revert=lambda _e: None)
+
+    asyncio.run(run())
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (1, 0) or tally.untraded_fees_sol != 19_000 / SOL:
+        return [
+            f"a fee read later: counted {got[0]} ({got[1]} unread), "
+            f"{tally.untraded_fees_sol} SOL; want 1 (0 unread), {19_000 / SOL}"
+        ]
+    return []
+
+
 def check_g_untraded_fees() -> bool:
     print("G: reverts, burns and closes count their fees, once each.")
-    return _report(_revert_problems() + _close_problems())
+    return _report(_revert_problems() + _settle_problems() + _close_problems())
 
 
 class _Lines(logging.Handler):

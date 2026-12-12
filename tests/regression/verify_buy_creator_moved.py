@@ -25,6 +25,8 @@ moved:
      pre-buy read comes from a node still showing the old one.
   G. A recovery read slower than `curve_refresh_budget` leaves the revert
      standing, though it would have shown the new creator.
+  H. A resend that sends nothing, its own curve read failing, leaves the
+     first buy's revert as the outcome, signature and all.
 
 Usage:
     uv run tests/regression/verify_buy_creator_moved.py
@@ -305,6 +307,21 @@ def check_g_slow_recovery_read() -> bool:
     )
 
 
+def check_h_resend_sends_nothing() -> bool:
+    print("H: a resend that sends nothing leaves the first revert standing.")
+    client = _Client(ConfirmationStatus.REVERTED)
+    # Regular path: pre-buy read, recovery read, then the resend's read fails.
+    curve = _Curve(TRADER, NEW_CREATOR, None)
+    result = asyncio.run(_buyer(client, curve, extreme_fast=False).execute(_coin()))
+    return _check(
+        "one send, its revert returned",
+        len(client.sent) == 1
+        and result.tx_signature == "SIG1"
+        and result.failure_reason is TradeFailureReason.REVERTED,
+        f"{len(client.sent)} sends, {result.tx_signature}, {result.failure_reason}",
+    )
+
+
 def main() -> int:
     results = [
         check_a_resent_for_new_creator(),
@@ -314,6 +331,7 @@ def main() -> int:
         check_e_other_venue_or_platform(),
         check_f_retry_keeps_creator(),
         check_g_slow_recovery_read(),
+        check_h_resend_sends_nothing(),
     ]
     for ok in results:
         print("  PASS" if ok else "  FAIL")

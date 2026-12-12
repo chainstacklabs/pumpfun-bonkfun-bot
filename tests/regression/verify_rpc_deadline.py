@@ -30,6 +30,8 @@ against a stub session on a virtual clock, so a 30s backoff costs no real time:
   9. A rate-limiter wait longer than what is left of the deadline sends
      nothing: the deadline was checked only before the wait, so a request
      could go out after it.
+ 10. A rate-limiter wait that returns on time but is resumed after the
+     deadline, the loop having been busy, sends nothing either.
 
 Usage:
     uv run tests/regression/verify_rpc_deadline.py
@@ -200,6 +202,17 @@ class _SlowRateLimit:
         await REAL_SLEEP(self.seconds)
 
 
+class _LateRateLimit:
+    """A rate limiter that hands its token at once, resumed `seconds` later."""
+
+    def __init__(self, clock: VirtualClock, seconds: float) -> None:
+        self.clock = clock
+        self.seconds = seconds
+
+    async def acquire(self) -> None:
+        self.clock.now += self.seconds
+
+
 async def _run(
     outcomes: list,
     clock: VirtualClock,
@@ -339,6 +352,24 @@ async def check_rate_limit_wait_honours_deadline() -> bool:
     )
 
 
+async def check_late_resume_sends_nothing() -> bool:
+    """A token taken in time but resumed after the deadline sends nothing.
+
+    Returns:
+        Whether the check passed
+    """
+    clock = VirtualClock()
+    ok = StubResponse(200, {"result": "ok"})
+    result, session, _elapsed = await _run(
+        [ok], clock, limiter=_LateRateLimit(clock, 0.3), deadline_seconds=0.05
+    )
+    return _check(
+        "rate-limiter wait resumed past the deadline: no request sent",
+        result is None and session.requests == 0,
+        f"{session.requests} request(s) sent",
+    )
+
+
 async def check_success_is_unaffected() -> bool:
     """A deadline does not disturb the happy path.
 
@@ -424,6 +455,7 @@ async def main() -> None:
         await check_tx_result_passes_remaining_budget(),
         await check_post_rpc_defaults(),
         await check_rate_limit_wait_honours_deadline(),
+        await check_late_resume_sends_nothing(),
     ]
 
     print("\n" + "=" * 72)

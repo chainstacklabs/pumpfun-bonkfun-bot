@@ -1052,10 +1052,12 @@ class SolanaClient:
         stays unread.
         """
         tally = session.current()
-        if not tally.wants_fee(signature):
-            return
         if transaction is not None:
+            # Fills in a fee an earlier read left unread; counts a new one.
+            tally.settle_fee(signature, _fee_lamports(transaction))
             tally.add_fee(signature, _fee_lamports(transaction))
+            return
+        if not tally.wants_fee(signature):
             return
         tally.add_fee(signature, None)
         task = asyncio.create_task(self._read_fee(tally, signature))
@@ -1285,6 +1287,10 @@ class SolanaClient:
                     )
                     break
                 session = await self._get_session()
+                # The wait can return after the deadline when the loop was busy.
+                if deadline.expired():
+                    logger.warning(f"RPC request {method} exceeded its {deadline}")
+                    break
 
                 async with session.post(
                     self.rpc_endpoint,
