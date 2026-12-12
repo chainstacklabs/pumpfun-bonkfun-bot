@@ -119,7 +119,7 @@ Main fields in `trades/trades.log`:
 
 Profit and loss come from each trade's transaction. Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts doesn't count as a loss, since cleanup returns it. Rent for an account the wallet can't close, such as pump.fun's creator fee vault, does.
 
-When a bot stops, it prints a session summary — trades, exit reasons, realized PnL per quote asset, fees, rent, and positions left for the next start — and appends it to `trades/sessions.log`.
+When a bot stops, it prints a session summary — trades, exit reasons, realized PnL per quote asset, fees, rent, and positions left for the next start — and appends it to `trades/sessions.log`. Its network fees cover every transaction the bot sent that session and saw land, including reverted ones and account burns and closes, which trade nothing; it says how much of the total those were.
 
 ## Configuration reference
 

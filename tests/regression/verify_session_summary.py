@@ -22,6 +22,13 @@ temporary folder:
   F. At shutdown the trader reports the positions its file still holds and
      the buys still pending there; a position sold and waiting for its close,
      or a pending buy cleared as never landed, counts as neither.
+  G. Fees no trade row carries count too: a transaction the client signed
+     that reverts, whichever confirmation path saw it, and a burn or account
+     close that landed. Each counts once, however often it is checked; a
+     revert already read to name its error is not read again; one signed in an
+     earlier run, resolved now, does not count; an unreadable fee is counted
+     as unread and left out of the sum. The summary's network fees include
+     them and say how much of it they are.
 
 Usage:
     uv run tests/regression/verify_session_summary.py
@@ -44,10 +51,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import base58  # noqa: E402
 from _fakes import _report  # noqa: E402
+from solders.hash import Hash  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
 
 from cleanup.manager import AccountCleanupManager  # noqa: E402
+from core.client import SolanaClient  # noqa: E402
 from core import session  # noqa: E402
 from core.pubkeys import TOKEN_PROGRAM, USDC_MINT, WSOL_MINT, quote_symbol  # noqa: E402
 from core.trade_deltas import TradeDeltas  # noqa: E402
@@ -226,6 +235,9 @@ class _CloseClient:
     async def confirm_transaction(self, *_a: object, **_k: object) -> bool:
         return True
 
+    async def record_untraded_fee(self, signature: str) -> None:
+        session.current().add_fee(signature, 5_000)
+
 
 def check_d_closes() -> bool:
     print("D: each account close counts with the rent it returned.")
@@ -244,6 +256,152 @@ def check_d_closes() -> bool:
     if (s.closes, s.rent_closed_sol) != (1, RENT / SOL):
         problems.append(f"closes {s.closes}, rent back {s.rent_closed_sol}")
     return _report(problems)
+
+
+class _Rpc:
+    """A client's RPC answers: a reverted transaction per signature, or none."""
+
+    def __init__(self, fees: dict[str, int | None]) -> None:
+        self.fees = fees
+        self.reads: list[str] = []
+
+    async def get_transaction(self, signature: str, **_k: object) -> dict | None:
+        self.reads.append(signature)
+        fee = self.fees.get(signature)
+        if fee is None:
+            return None
+        return {
+            "meta": {"err": {"InstructionError": [0, {"Custom": 2006}]}, "fee": fee}
+        }
+
+    async def status(self, _body: dict, **_k: object) -> dict:
+        return {
+            "result": {
+                "value": [
+                    {"slot": 1, "confirmationStatus": "confirmed", "err": {"x": 1}}
+                ]
+            }
+        }
+
+
+def _client(rpc: _Rpc) -> SolanaClient:
+    client = SolanaClient.__new__(SolanaClient)
+    client._get_transaction_result = rpc.get_transaction  # noqa: SLF001
+    client.post_rpc = rpc.status
+    return client
+
+
+async def _signed_by_client() -> str:
+    """Sign through `build_and_send_transaction`, as the bot does."""
+
+    class _Node:
+        async def send_transaction(self, transaction: object, _opts: object) -> object:
+            return SimpleNamespace(value=transaction.signatures[0])
+
+    class _Limiter:
+        async def acquire(self) -> None:
+            return None
+
+    client = SolanaClient.__new__(SolanaClient)
+    client._client = _Node()  # noqa: SLF001
+    client._cached_blockhash = Hash.default()  # noqa: SLF001
+    client._cached_last_valid_block_height = 1  # noqa: SLF001
+    client._blockhash_lock = asyncio.Lock()  # noqa: SLF001
+    client._rate_limiter = _Limiter()  # noqa: SLF001
+
+    async def get_client() -> _Node:
+        return client._client  # noqa: SLF001
+
+    client.get_client = get_client
+    signature = await client.build_and_send_transaction([], Keypair(), max_retries=1)
+    return str(signature)
+
+
+def _revert_problems() -> list[str]:
+    """Reverts on every confirmation path, signed here, earlier or unreadable."""
+    problems = []
+    session.start("bot-seven")
+    tally = session.current()
+    signed = asyncio.run(_signed_by_client())
+    if not tally.wants_fee(signed):
+        problems.append("a transaction the client signed is not this session's")
+    named, status, unread, earlier = "named", "status", "unread", "earlier"
+    for signature in (named, status, unread):
+        tally.note_signed(signature)
+    rpc = _Rpc({signed: 7_000, named: 11_000, status: 13_000, earlier: 17_000})
+    client = _client(rpc)
+
+    reads_to_name: list[int] = []
+
+    async def run() -> None:
+        # The status path, its error named from the transaction it read.
+        await client._name_status_revert(named, {"Custom": 2006}, None)  # noqa: SLF001
+        reads_to_name.append(rpc.reads.count(named))
+        # Seen again by a later check: counted once.
+        await client.verify_transaction_status(named, on_revert=lambda _e: None)
+        await client.verify_transaction_status(signed, on_revert=lambda _e: None)
+        await client.get_signature_outcome(status)
+        await client.record_untraded_fee(unread)
+        await client.get_signature_outcome(earlier)
+
+    asyncio.run(run())
+    if reads_to_name != [1]:
+        problems.append(f"naming a revert and counting its fee read it {reads_to_name}")
+    if earlier in rpc.reads:
+        problems.append("read the fee of a transaction signed in an earlier run")
+    want = (7_000 + 11_000 + 13_000) / SOL
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (4, 1) or abs(tally.untraded_fees_sol - want) > 1e-15:  # noqa: PLR2004
+        problems.append(
+            f"counted {got[0]} ({got[1]} unread), {tally.untraded_fees_sol} SOL; "
+            f"want 4 (1 unread), {want}"
+        )
+    tally.network_fees_sol = 2 / SOL
+    line = next(
+        x for x in tally.lines(held=0, pending=0) if x.startswith("Session costs")
+    )
+    total = f"network fees {(2 / SOL) + want:.6f} SOL"
+    share = f"({want:.6f} of it on 4 transaction(s) that traded nothing"
+    if total not in line or share not in line or "1 unread" not in line:
+        problems.append(f"costs line: {line}")
+    logged = tally.as_dict(held=0, pending=0)["network_fees_sol"]
+    if abs(logged - (2 / SOL + want)) > 1e-15:  # noqa: PLR2004
+        problems.append("sessions.log network_fees_sol leaves them out")
+    return problems
+
+
+def _close_problems() -> list[str]:
+    """A landed close counts its fee only when signed this session."""
+    problems = []
+    session.start("bot-eight")
+    mint, owner = Pubkey.new_unique(), Pubkey.new_unique()
+    wallet = SimpleNamespace(
+        pubkey=owner, keypair=None, get_associated_token_address=lambda *_a: owner
+    )
+    asyncio.run(
+        AccountCleanupManager(
+            _CloseClient(mint, owner), wallet, priority_fee_manager=None
+        ).cleanup_ata(mint, TOKEN_PROGRAM, after_slot=1)
+    )
+    s = session.current()
+    if (s.untraded_transactions, s.untraded_fees_sol) != (0, 0.0):
+        problems.append("a close not signed this session was counted")
+    session.start("bot-nine")
+    session.current().note_signed("closed")
+    asyncio.run(
+        AccountCleanupManager(
+            _CloseClient(mint, owner), wallet, priority_fee_manager=None
+        ).cleanup_ata(mint, TOKEN_PROGRAM, after_slot=1)
+    )
+    s = session.current()
+    if (s.untraded_transactions, s.untraded_fees_sol) != (1, 5_000 / SOL):
+        problems.append(f"a landed close counted {s.untraded_transactions}")
+    return problems
+
+
+def check_g_untraded_fees() -> bool:
+    print("G: reverts, burns and closes count their fees, once each.")
+    return _report(_revert_problems() + _close_problems())
 
 
 class _Lines(logging.Handler):
@@ -330,6 +488,7 @@ def main() -> int:
                 check_d_closes(),
                 check_e_report(),
                 check_f_trader_reports_what_is_left(),
+                check_g_untraded_fees(),
             ]
         finally:
             os.chdir(cwd)

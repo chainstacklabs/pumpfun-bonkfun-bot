@@ -32,6 +32,7 @@ from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
+from core import session
 from core.rpc_rate_limiter import TokenBucketRateLimiter
 from core.trade_deltas import TradeDeltas, paid_by, read_trade_deltas
 from interfaces.core import ConfirmationStatus
@@ -680,6 +681,7 @@ class SolanaClient:
             signer_keypair.pubkey(), instructions, [], recent_blockhash
         )
         transaction = VersionedTransaction(message, [signer_keypair])
+        session.current().note_signed(str(transaction.signatures[0]))
         if on_signed is not None:
             on_signed(transaction.signatures[0], last_valid_block_height)
 
@@ -882,6 +884,8 @@ class SolanaClient:
                         str(signature), status["err"], program
                     )
                 )
+            else:
+                await self.record_untraded_fee(str(signature))
             return ConfirmationStatus.REVERTED, slot
         return ConfirmationStatus.SUCCESS, slot
 
@@ -987,6 +991,7 @@ class SolanaClient:
 
         tx_err = result.get("meta", {}).get("err")
         if tx_err:
+            await self.record_untraded_fee(signature, result)
             error = _revert_text(tx_err, transaction=result)
             self._report_revert(signature, error, on_revert)
             return ConfirmationStatus.REVERTED
@@ -1012,7 +1017,31 @@ class SolanaClient:
                 logger.warning(
                     f"Could not read {signature[:16]}... to name its error: {e!r}"
                 )
+        await self.record_untraded_fee(signature, transaction)
         return _revert_text(err, transaction=transaction, venue=venue)
+
+    async def record_untraded_fee(
+        self, signature: str, transaction: dict | None = None
+    ) -> None:
+        """Count a landed transaction's fee in the session when no trade row will.
+
+        For a revert, a burn or an account close: a trade row carries its own
+        fee. Only a transaction this session signed counts, once; its
+        `getTransaction` result is read, bounded by `REVERT_NAME_BUDGET`, unless
+        `transaction` is it. An unreadable fee is counted as unread.
+        """
+        tally = session.current()
+        if not tally.wants_fee(signature):
+            return
+        if transaction is None:
+            try:
+                transaction = await self._get_transaction_result(
+                    signature, budget_seconds=REVERT_NAME_BUDGET
+                )
+            except Exception as e:  # noqa: BLE001 - the fee is bookkeeping
+                logger.debug(f"Could not read the fee of {signature[:16]}...: {e!r}")
+        fee = ((transaction or {}).get("meta") or {}).get("fee")
+        tally.add_fee(signature, fee if isinstance(fee, int) else None)
 
     @staticmethod
     def _report_revert(
