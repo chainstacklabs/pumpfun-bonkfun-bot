@@ -27,6 +27,9 @@ against a stub session on a virtual clock, so a 30s backoff costs no real time:
   6. A successful response is unaffected by the deadline.
   7. _get_transaction_result hands each lookup only the budget that is left.
   8. post_rpc's defaults are the ones the checks above assume.
+  9. A rate-limiter wait longer than what is left of the deadline sends
+     nothing: the deadline was checked only before the wait, so a request
+     could go out after it.
 
 Usage:
     uv run tests/regression/verify_rpc_deadline.py
@@ -183,7 +186,26 @@ def _check(label: str, passed: bool, detail: str) -> bool:  # noqa: FBT001
     return passed
 
 
-async def _run(outcomes: list, clock: VirtualClock, **kwargs: float) -> tuple:
+#: The real sleep, for a stub that must take wall time while the clock is virtual.
+REAL_SLEEP = asyncio.sleep
+
+
+class _SlowRateLimit:
+    """A rate limiter whose token takes `seconds` of real time to come."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    async def acquire(self) -> None:
+        await REAL_SLEEP(self.seconds)
+
+
+async def _run(
+    outcomes: list,
+    clock: VirtualClock,
+    limiter: object | None = None,
+    **kwargs: float,
+) -> tuple:
     """Drive the real post_rpc against the stub on a virtual clock.
 
     Args:
@@ -196,6 +218,8 @@ async def _run(outcomes: list, clock: VirtualClock, **kwargs: float) -> tuple:
     """
     session = StubSession(outcomes)
     solana_client = _make_client(session)
+    if limiter is not None:
+        solana_client._rate_limiter = limiter  # noqa: SLF001
     started = clock.now
     real_sleep, real_monotonic = asyncio.sleep, client_module.monotonic
     asyncio.sleep = clock.sleep
@@ -297,6 +321,24 @@ async def check_spent_deadline_sends_nothing() -> bool:
     )
 
 
+async def check_rate_limit_wait_honours_deadline() -> bool:
+    """A token arriving after the deadline is not spent on a late request.
+
+    Returns:
+        Whether the check passed
+    """
+    clock = VirtualClock()
+    ok = StubResponse(200, {"result": "ok"})
+    result, session, _elapsed = await _run(
+        [ok], clock, limiter=_SlowRateLimit(0.3), deadline_seconds=0.05
+    )
+    return _check(
+        "rate-limiter wait past the deadline: no request sent",
+        result is None and session.requests == 0,
+        f"{session.requests} request(s) sent",
+    )
+
+
 async def check_success_is_unaffected() -> bool:
     """A deadline does not disturb the happy path.
 
@@ -381,6 +423,7 @@ async def main() -> None:
         await check_success_is_unaffected(),
         await check_tx_result_passes_remaining_budget(),
         await check_post_rpc_defaults(),
+        await check_rate_limit_wait_honours_deadline(),
     ]
 
     print("\n" + "=" * 72)

@@ -438,7 +438,7 @@ class PlatformAwareBuyer(Trader):
         curve_refresh_budget: float = 2.0,
         *,
         trust_create_event: bool = True,
-        block0_tax_bps: Callable[[], int] | None = None,
+        block0_tax_bps: Callable[[], int | None] | None = None,
     ):
         """Initialize platform-aware token buyer.
 
@@ -466,7 +466,8 @@ class PlatformAwareBuyer(Trader):
             block0_tax_bps: The pump.fun block 0 tax rate now, read with no RPC
                 call; a pump.fun curve buy's cost cap makes room for it, so a
                 buy landing in the coin's creation slot is not refused for its
-                tax. None leaves the cap as it was (`trade.block0: skip`).
+                tax. None leaves the cap as it was (`trade.block0: skip`); a
+                rate it answers None for, not read yet, refuses such a buy.
         """
         self.client = client
         self.wallet = wallet
@@ -498,15 +499,21 @@ class PlatformAwareBuyer(Trader):
         """
         return self.quote_amounts.get(quote_mint)
 
-    def _block0_tax_fraction(self, token_info: TokenInfo, venue: object) -> float:
-        """The share of the spend a pump.fun curve buy may owe as block 0 tax."""
+    def _block0_tax_fraction(
+        self, token_info: TokenInfo, venue: object
+    ) -> float | None:
+        """The share of the spend a pump.fun curve buy may owe as block 0 tax.
+
+        None when the buy needs the rate and none has been read yet.
+        """
         if (
             self.block0_tax_bps is None
             or token_info.platform != Platform.PUMP_FUN
             or not isinstance(venue, CurveMarket)
         ):
             return 0.0
-        return self.block0_tax_bps() / 10_000
+        bps = self.block0_tax_bps()
+        return None if bps is None else bps / 10_000
 
     async def execute(self, token_info: TokenInfo) -> TradeResult:
         """Execute buy operation using platform-specific implementations.
@@ -728,11 +735,18 @@ class PlatformAwareBuyer(Trader):
                     token_amount * (1 - self.slippage) * 10**TOKEN_DECIMALS
                 )
             else:
+                tax = self._block0_tax_fraction(token_info, venue)
+                if tax is None:
+                    return TradeResult(
+                        success=False,
+                        platform=token_info.platform,
+                        error_message=(
+                            "pump.fun's block 0 tax rate is not read yet; not "
+                            "buying without room for it"
+                        ),
+                    )
                 max_quote_amount_raw = int(
-                    quote_amount
-                    * quote_unit
-                    * (1 + self.slippage)
-                    * (1 + self._block0_tax_fraction(token_info, venue))
+                    quote_amount * quote_unit * (1 + self.slippage) * (1 + tax)
                 )
                 token_amount_raw = int(token_amount * 10**TOKEN_DECIMALS)
 

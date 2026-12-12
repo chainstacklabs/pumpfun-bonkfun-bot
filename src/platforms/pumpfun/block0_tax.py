@@ -25,9 +25,10 @@ class Block0TaxRate:
 
     `read_at_startup` before trading, then `start` refreshes it every
     `REFRESH_SECONDS`, or every `RETRY_SECONDS` while no read has landed: until
-    one does, `current()` is 0 and a buy gets no room for the tax. pump.fun
-    changes the rate without notice, and its docs have shown a different rate
-    from the chain's, so it is never hardcoded.
+    one does, `current()` is None and the buyer refuses the buys that would
+    need room for the tax. pump.fun changes the rate without notice, and its
+    docs have shown a different rate from the chain's, so it is never
+    hardcoded.
     """
 
     REFRESH_SECONDS = 60.0
@@ -39,9 +40,9 @@ class Block0TaxRate:
         self.bps: int | None = None
         self._task: asyncio.Task | None = None
 
-    def current(self) -> int:
-        """The last rate read; 0 before any read succeeded."""
-        return self.bps or 0
+    def current(self) -> int | None:
+        """The last rate read; None before any read succeeded."""
+        return self.bps
 
     async def read(self) -> int | None:
         """Read the rate now; the last known rate when the read fails."""
@@ -66,7 +67,7 @@ class Block0TaxRate:
         """
         if await self.read() is None:
             logger.warning(
-                "No block 0 tax rate read yet: buys get no room for the tax "
+                "No block 0 tax rate read yet: new pump.fun coins are not bought "
                 f"until one lands; retrying every {self.RETRY_SECONDS:g}s"
             )
         return self.bps

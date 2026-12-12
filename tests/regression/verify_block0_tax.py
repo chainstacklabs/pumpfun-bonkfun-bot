@@ -40,8 +40,8 @@ no funds moved:
   F. `Block0TaxRate` reads the rate off the recorded Global, reads 0 off a
      Global from before the tax, keeps the last rate when a read fails, and
      answers `current()` with no RPC call; the trader keeps one only for a
-     pump.fun launch bot under `pay`. A rate never read stays None, apart
-     from a read 0; startup reads once without holding the bot up, and the
+     pump.fun launch bot under `pay`. A rate never read is None, apart from
+     a read 0; startup reads once without holding the bot up, and the
      background refresh retries every `RETRY_SECONDS` until a read lands,
      rather than once a minute.
   H. A buy recovered after an unconfirmed send (`PositionManager._landed_buy`)
@@ -50,7 +50,8 @@ no funds moved:
   G. Under `pay`, a pump.fun curve buy's `max_sol_cost` makes room for the
      tax on top of slippage, in extreme fast mode and on the regular path, so
      a buy that lands in the creation slot is not refused for it; without a
-     rate (`skip`) the cap is as before.
+     rate (`skip`) the cap is as before; while the tracker has read no rate
+     yet, the buy is refused before anything is sent.
 
 Usage:
     uv run tests/regression/verify_block0_tax.py
@@ -484,8 +485,8 @@ async def _rate_problems() -> list[str]:
         problems.append("block0_tax_bps off the recorded or a pre-tax Global")
     client = _GlobalClient(raw)
     rate = Block0TaxRate(client)
-    if rate.current() != 0:
-        problems.append(f"before any read: {rate.current()}")
+    if rate.current() is not None:
+        problems.append(f"before any read: {rate.current()}, want None")
     await rate.read()
     client.data = None
     await rate.read()
@@ -504,7 +505,7 @@ async def _startup_problems(raw: bytes) -> list[str]:
     rate = _quick(Block0TaxRate(down))
     if await rate.read_at_startup() is not None or rate.bps is not None:
         problems.append(f"a node that never answers read as {rate.bps}")
-    if down.calls != 1 or rate.current() != 0:
+    if down.calls != 1 or rate.current() is not None:
         problems.append(f"startup read {down.calls} times, current {rate.current()}")
     zero = _quick(Block0TaxRate(_GlobalClient(raw[:GLOBAL_TAX_OFFSET])))
     if await zero.read_at_startup() != 0 or zero.bps != 0:
@@ -631,11 +632,19 @@ def _max_sol_cost(*, extreme_fast: bool, rate: int | None) -> int:
         max_retries=1,
         extreme_fast_token_amount=FAST_TOKENS,
         extreme_fast_mode=extreme_fast,
-        block0_tax_bps=None if rate is None else (lambda: rate),
+        block0_tax_bps=None if rate is None else (lambda: None if rate < 0 else rate),
     )
-    asyncio.run(buyer.execute(coin))
+    result = asyncio.run(buyer.execute(coin))
+    if not client.sent:
+        print(f"    not sent: {result.error_message}")
+        # Refused for the missing rate, not failed some other way.
+        return -1 if "tax rate is not read yet" in (result.error_message or "") else -2
     buy = next(ix for ix in client.sent[0] if ix.program_id == PumpFunAddresses.PROGRAM)
     return int.from_bytes(bytes(buy.data)[16:24], "little")
+
+
+#: `_max_sol_cost`'s stand-in for a rate the tracker answers None for.
+UNREAD = -1
 
 
 def check_g_cost_cap() -> bool:
@@ -653,6 +662,9 @@ def check_g_cost_cap() -> bool:
         results.append(
             _check(f"{mode}, no rate", without == base, f"{without} want {base}")
         )
+        # A rate the tracker has not read yet (`UNREAD`): refused, not sent.
+        unread = _max_sol_cost(extreme_fast=fast, rate=UNREAD)
+        results.append(_check(f"{mode}, rate unread", unread == -1, f"{unread}"))
     return all(results)
 
 

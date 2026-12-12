@@ -304,7 +304,8 @@ the trader is the coin's tax-exempt creator.
   advance, so `trade.block0` chooses: `pay` (default) sends at once and
   raises the buy's `max_sol_cost` by the rate (`platforms/pumpfun/block0_tax.py`
   reads it before trading and every minute after, every 2 seconds while no
-  read has landed, never on the buy path), so
+  read has landed, never on the buy path; a buy that needs it is refused until
+  one lands), so
   the tax cannot make a buy revert `TooMuchSolRequired`; `skip` holds the buy
   until the node reports a slot past the creation slot, polling it for at most
   2 seconds. Release on a reading, never on elapsed time: slots often run

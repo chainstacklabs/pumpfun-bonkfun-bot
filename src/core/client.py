@@ -81,6 +81,12 @@ class _Deadline:
         self.seconds = seconds
         self._expires_at = None if seconds is None else monotonic() + seconds
 
+    def left(self) -> float | None:
+        """Seconds left of the budget, 0 once spent; None without a deadline."""
+        if self._expires_at is None:
+            return None
+        return max(self._expires_at - monotonic(), 0.0)
+
     def expired(self) -> bool:
         """Check whether the budget is already spent.
 
@@ -1266,7 +1272,18 @@ class SolanaClient:
                 break
 
             try:
-                await self._rate_limiter.acquire()
+                # A token is taken only when acquire returns, so giving up the
+                # wait costs none; a request sent after the deadline would.
+                try:
+                    await asyncio.wait_for(
+                        self._rate_limiter.acquire(), deadline.left()
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        f"RPC request {method} exceeded its {deadline} waiting "
+                        f"for the rate limiter"
+                    )
+                    break
                 session = await self._get_session()
 
                 async with session.post(
