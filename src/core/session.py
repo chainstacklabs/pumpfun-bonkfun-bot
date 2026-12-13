@@ -67,6 +67,8 @@ class Session:
     _unread: set[str] = field(default_factory=set, repr=False)
     #: Transactions signed this session; only their fees are this session's.
     _signed: set[str] = field(default_factory=set, repr=False)
+    #: Fees of those read when they were confirmed, until counted.
+    _landed: dict[str, int] = field(default_factory=dict, repr=False)
 
     def add_trade(  # noqa: PLR0913
         self,
@@ -122,6 +124,15 @@ class Session:
     def wants_fee(self, signature: str) -> bool:
         """Whether `add_fee` would count this transaction: signed here, not yet counted."""
         return signature in self._signed and signature not in self._fee_signatures
+
+    def keep_landed_fee(self, signature: str, lamports: int | None) -> None:
+        """Hold the fee a confirmation read, for a later `landed_fee`."""
+        if lamports is not None and self.wants_fee(signature):
+            self._landed[signature] = lamports
+
+    def landed_fee(self, signature: str) -> int | None:
+        """The fee `keep_landed_fee` held, handed over once; None when none was."""
+        return self._landed.pop(signature, None)
 
     def add_fee(self, signature: str, lamports: int | None) -> None:
         """Count the fee of a landed transaction that traded nothing, once.

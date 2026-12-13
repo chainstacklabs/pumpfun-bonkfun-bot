@@ -28,7 +28,9 @@ temporary folder:
      revert already read to name its error is not read again, and one that
      was not is read in the background, counted as unread until then, so no
      caller waits on it, and closing the client lets such a read land first;
-     a later check that reads one still unread fills it in. One signed in an
+     a later check that reads one still unread fills it in, and a close
+     confirmed by reading its transaction counts that read's fee without
+     reading it again. One signed in an
      earlier run, resolved now, does not count; an unreadable fee stays unread
      and out of the sum. The summary's
      network fees include them and say how much of it they are.
@@ -64,7 +66,7 @@ from core.client import SolanaClient  # noqa: E402
 from core import session  # noqa: E402
 from core.pubkeys import TOKEN_PROGRAM, USDC_MINT, WSOL_MINT, quote_symbol  # noqa: E402
 from core.trade_deltas import TradeDeltas  # noqa: E402
-from interfaces.core import Platform, TokenInfo  # noqa: E402
+from interfaces.core import ConfirmationStatus, Platform, TokenInfo  # noqa: E402
 from trading import trade_log  # noqa: E402
 from trading.base import PendingBuy, TradeResult  # noqa: E402
 from trading.pnl import SalePnl  # noqa: E402
@@ -461,9 +463,56 @@ def _settle_problems() -> list[str]:
     return []
 
 
+def _kept_fee_problems() -> list[str]:
+    """A close confirmed by reading its transaction counts that read's fee."""
+    session.start("bot-eleven")
+    tally = session.current()
+    tally.note_signed("closed")
+    reads: list[str] = []
+    client = _client(_Rpc({}))
+
+    async def read_once(signature: str, **_k: object) -> dict | None:
+        reads.append(signature)
+        if reads.count(signature) > 1:
+            return None
+        return {"meta": {"err": None, "fee": 5_000}}
+
+    client._get_transaction_result = read_once  # noqa: SLF001
+
+    async def run() -> list:
+        statuses = [
+            await client.verify_transaction_status("closed"),
+            await client.verify_transaction_status("not-ours"),
+        ]
+        client.record_untraded_fee("closed")
+        await client.close()
+        return statuses
+
+    statuses = asyncio.run(run())
+    problems = []
+    if statuses != [ConfirmationStatus.SUCCESS] * 2:
+        problems.append(f"confirmations read {statuses}")
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (1, 0) or tally.untraded_fees_sol != 5_000 / SOL:
+        problems.append(
+            f"a confirmed close: counted {got[0]} ({got[1]} unread), "
+            f"{tally.untraded_fees_sol} SOL; want 1 (0 unread), {5_000 / SOL}"
+        )
+    if reads.count("closed") != 1:
+        problems.append(f"a confirmed close was read {reads.count('closed')} times")
+    if tally._landed:  # noqa: SLF001
+        problems.append(f"fees held after counting: {tally._landed}")  # noqa: SLF001
+    return problems
+
+
 def check_g_untraded_fees() -> bool:
     print("G: reverts, burns and closes count their fees, once each.")
-    return _report(_revert_problems() + _settle_problems() + _close_problems())
+    return _report(
+        _revert_problems()
+        + _settle_problems()
+        + _kept_fee_problems()
+        + _close_problems()
+    )
 
 
 class _Lines(logging.Handler):

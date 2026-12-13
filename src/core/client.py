@@ -1015,6 +1015,8 @@ class SolanaClient:
             self._report_revert(signature, error, on_revert)
             return ConfirmationStatus.REVERTED
 
+        # A close is counted after it is confirmed: spare it a second read.
+        session.current().keep_landed_fee(signature, _fee_lamports(result))
         return ConfirmationStatus.SUCCESS
 
     async def _name_status_revert(
@@ -1046,16 +1048,21 @@ class SolanaClient:
 
         For a revert, a burn or an account close: a trade row carries its own
         fee. Only a transaction this session signed counts, once. Never waits:
-        without `transaction`, its `getTransaction` result, the fee counts as
-        unread now and is read in the background, bounded by
+        without `transaction`, its `getTransaction` result, the fee is the one
+        `verify_transaction_status` read when it confirmed it, or else counts
+        as unread now and is read in the background, bounded by
         `REVERT_NAME_BUDGET`; one not read by the time the session is reported
         stays unread.
         """
         tally = session.current()
         if transaction is not None:
+            lamports = _fee_lamports(transaction)
+        else:
+            lamports = tally.landed_fee(signature)
+        if transaction is not None or lamports is not None:
             # Fills in a fee an earlier read left unread; counts a new one.
-            tally.settle_fee(signature, _fee_lamports(transaction))
-            tally.add_fee(signature, _fee_lamports(transaction))
+            tally.settle_fee(signature, lamports)
+            tally.add_fee(signature, lamports)
             return
         if not tally.wants_fee(signature):
             return
