@@ -372,10 +372,16 @@ def _revert_problems() -> list[str]:
         await client.get_signature_outcome(earlier)
         # Shutdown closes the client: a fee still being read lands first.
         await client.close()
+        # By now any background read has run: the naming read and the later
+        # check's own, no third one to count the fee.
+        reads_to_name.append(rpc.reads.count(named))
 
     asyncio.run(run())
-    if reads_to_name != [1]:
-        problems.append(f"naming a revert and counting its fee read it {reads_to_name}")
+    if reads_to_name != [1, 2]:
+        problems.append(
+            f"reads of a named revert, after naming and at shutdown: "
+            f"{reads_to_name}, want [1, 2]"
+        )
     if waited[0] >= SLOW_READ:
         problems.append(f"a revert check waited {waited[0]:.2f}s for its fee read")
     if unread_meanwhile != [1]:
