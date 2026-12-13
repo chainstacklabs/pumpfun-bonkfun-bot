@@ -6,6 +6,9 @@ the `launchlab` platform and covers all of them; `platforms/letsbonk/` and
 `platforms/stonkfun/` are presets that only name their platform configs, and
 `platforms/launchlab_presets.py` maps each platform to what it covers. The IDL is
 `idl/raydium_launchlab_idl.json`, pulled from the program's on-chain IDL account.
+`idl/raydium_cpmm_idl.json` is `raydium_cpmm/raydium_cp_swap.json` from
+`github.com/raydium-io/raydium-idl` (commit `e7e0c96`), used only to name Raydium
+CPMM errors.
 
 ## Platforms are platform configs
 

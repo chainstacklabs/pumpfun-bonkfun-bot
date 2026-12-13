@@ -30,6 +30,21 @@ For a step-by-step guide, see [Solana: Creating a trading and sniping pump.fun b
 
 ---
 
+## Features
+
+- **Platforms:** pump.fun, plus every Raydium LaunchLab launchpad (letsbonk.fun, StonkFun and the rest, picked by platform config).
+- **Four listeners:** `logs`, `blocks`, Geyser gRPC and `shreds`, which sees a coin before it executes.
+- **Entries:** new coins on their bonding curve, or coins as they graduate to PumpSwap or Raydium CPMM.
+- **[Extreme fast mode](#extreme-fast-mode):** no RPC call between detecting a coin and sending the buy.
+- **Exits:** take profit and stop loss, time-based, or manual hold; [several positions at once](#several-positions-at-once).
+- **[Positions survive a restart](#positions-survive-a-restart):** pending buys are resolved from their signatures; `pump_bot_positions` shows them and can sell them all.
+- **[Any quote asset](#non-sol-quote-assets):** SOL, USDC, or the tokenized stocks StonkFun coins trade in.
+- **[Pre-buy checks](docs/pre-buy-checks.md):** mayhem mode, top holders, or your own.
+- **PnL from the chain:** each trade is read back from its transaction, and a session summary adds up fees and rent.
+- **[Encrypted keystore](#encrypted-keystore)** shared with pumpfun-cli and pumpclaw; token account rent reclaimed after trading.
+
+How it works, in more depth: [trading lifecycle](docs/trading-lifecycle.md) · [listeners and Geyser](docs/listeners-and-geyser.md) · [pump.fun protocol](docs/pumpfun-protocol.md) · [LaunchLab protocol](docs/launchlab-protocol.md) · [pre-buy checks](docs/pre-buy-checks.md) · [regression tests](docs/regression-tests.md)
+
 ## Getting started
 
 ### 1. Prerequisites
@@ -89,12 +104,11 @@ Run from the folder that holds `bots/`:
 pump_bot                                        # every enabled bot
 pump_bot --config bots/bot-sniper-2-logs.yaml   # only this bot, even if it says enabled: false
 pump_bot --verbose                              # every log line on the terminal, not only events
-uv run src/bot_runner.py                        # same as pump_bot, without the installed command
 ```
 
 Each bot logs its wallet address at startup. After that, the terminal shows one short colored line per event: a coin found, a buy, an exit, a sale with its profit or loss, a skipped coin, a warning. `--verbose` adds the detail (prices, confirmations, fees, cleanup). Set `NO_COLOR=1` to turn color off.
 
-A bot that can't start (an invalid config, a wallet that won't unlock, an `rpc_endpoint` that doesn't answer) is skipped with one line saying why. Exit status: 0 when every enabled bot ran without an error, 1 otherwise, 130 after Ctrl+C and 143 after SIGTERM. SIGTERM stops the bots the same way as Ctrl+C.
+A bot that can't start (an invalid config, a wallet that won't unlock, an `rpc_endpoint` that doesn't answer) is skipped with one line saying why.
 
 ## Output
 
@@ -118,9 +132,7 @@ Main fields in `trades/trades.log`:
 - `pnl` — on a sell, that sale's realized profit or loss in the quote asset.
 - `from_chain: false` — the transaction couldn't be read in time, so the figures are estimates.
 
-Profit and loss come from each trade's transaction. Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts doesn't count as a loss, since cleanup returns it. Rent for an account the wallet can't close, such as pump.fun's creator fee vault, does.
-
-When a bot stops, it prints a session summary — trades, exit reasons, realized PnL per quote asset, fees, rent, and positions left for the next start — and appends it to `trades/sessions.log`.
+Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts isn't a loss, since cleanup returns it; rent for one it can't close, such as pump.fun's creator fee vault, is. When a bot stops, it prints a session summary (trades, exit reasons, PnL per quote asset, fees, rent, positions left) and appends it to `trades/sessions.log`.
 
 ## Configuration reference
 
@@ -195,7 +207,7 @@ The bot saves each position it monitors (`tp_sl` or `time_based`) to `positions/
 
 To stop the bot managing a coin, stop the bot and delete the coin's entry from the file.
 
-The file is named after the bot's `name`. Give each bot its own name: bots that share one get separate files and a warning. If you rename a bot, rename its file too. Only one process can use a positions file at a time, so a bot whose file is in use doesn't start. A file the bot can't read is moved aside to `<name>.json.unreadable`.
+The file is named after the bot's `name`, so give each bot its own, and rename the file if you rename the bot.
 
 ### Check and close positions
 
@@ -220,7 +232,7 @@ pump_bot_wallet import bots/wallet.enc --keypair-file ~/.config/solana/id.json
 pump_bot_wallet show bots/wallet.enc       # print the public key
 ```
 
-The password comes from `KEYSTORE_PASSWORD`, then `PUMPFUN_PASSWORD`, then a hidden prompt. The command doesn't read `.env`, so export a variable in your shell or use the prompt. The key is never taken as a command-line argument: use the prompt, `--keypair-file` or `--from-env VAR`. An existing file is replaced only with `--force`. Back up the file and the password: losing either loses the wallet.
+The password comes from `KEYSTORE_PASSWORD`, then `PUMPFUN_PASSWORD`, then a hidden prompt; the command doesn't read `.env`. Back up the file and the password: losing either loses the wallet.
 
 Then replace `private_key` in the bot config with the file's path, and set `KEYSTORE_PASSWORD` in the bot's `env_file`:
 
@@ -228,9 +240,7 @@ Then replace `private_key` in the bot config with the file's path, and set `KEYS
 keystore: "./wallet.enc"
 ```
 
-A relative path is looked up next to the bot config first, then in the folder you run the bot from. The bot unlocks the file at startup and doesn't start if it can't.
-
-pumpfun-cli and pumpclaw use the same file, so one wallet can serve all three, for example with `keystore: "~/.config/pumpfun-cli/wallet.enc"`. The CLI reads only `PUMPFUN_PASSWORD`, so for a shared wallet set that variable.
+A relative path is looked up next to the bot config first, then in the folder you run the bot from. pumpfun-cli and pumpclaw read the same file (with `PUMPFUN_PASSWORD`), so one wallet can serve all three.
 
 ### Non-SOL quote assets
 
@@ -302,25 +312,17 @@ Related guides: [Listening to pump.fun migrations](https://docs.chainstack.com/d
 `tests/regression/` has one offline script per fixed bug, each naming the bug in its docstring. They move no funds. Run them after any change to `src/`, and after a pump.fun program upgrade:
 
 ```bash
-uv run tests/regression/run_all.py                      # the whole set
-uv run tests/regression/verify_v2_account_layout.py     # account layouts, PDAs, encoding
-uv run tests/regression/verify_curve_account_sizes.py   # 125/151/256-byte curves all decode
-uv run tests/regression/verify_tx_status_checks.py      # every path reads meta.err
+uv run tests/regression/run_all.py
 ```
 
 ## Development tools
 
-`tools/` has the scripts used to exercise the bot. They import `src/`, and several spend real funds, so read the module docstring first.
+`tools/` has the scripts used to exercise the bot: simulations, listener races and live round trips. They import `src/`, and the `live_*` ones spend real funds, so read a script's docstring before you run it.
 
 ```bash
-uv run tools/simulate_v2_trades.py <MINT>    # mainnet simulation, no funds moved
-uv run tools/simulate_bot_buy_path.py        # the bot's buy path against a fresh coin, no funds moved
-uv run tools/compare_listeners.py            # race the pump.fun listeners against each other
-uv run tools/compare_migration_listeners.py  # race the two migration detection methods
-uv run tools/cleanup_accounts.py <MINT>      # close a leftover token account — submits a transaction
-uv run tools/launchlab_create_coin.py --platform-config <ADDRESS>  # LaunchLab launch on a local validator (surfpool)
-uv run tools/live_v2_round_trip.py --yes     # real buy_v2 + sell_v2 — SPENDS REAL FUNDS
-uv run tools/live_listener_matrix.py --yes   # real round trip per listener — SPENDS REAL FUNDS
+uv run tools/simulate_bot_buy_path.py     # the bot's buy path against a fresh coin, no funds moved
+uv run tools/compare_listeners.py         # race the pump.fun listeners against each other
+uv run tools/cleanup_accounts.py <MINT>   # close a leftover token account; submits a transaction
 ```
 
 ## Throughput and rate limits
@@ -329,29 +331,14 @@ Every node provider has its own limits: available methods, requests per second, 
 
 The bot caps its own request rate at `node.max_rps` (default 25), allowing short bursts, and retries HTTP 429 responses with exponential backoff.
 
-No provider serves `getProgramAccounts` over the whole pump.fun program anymore; it owns too many accounts. Use a filtered subscription instead, as `cookbook/pumpfun/graduation/pumpfun_watch_graduating_programsubscribe.py` does.
-
 For faster execution, a Chainstack Global Node with the [Warp transactions](https://docs.chainstack.com/docs/warp-transactions?utm_source=github&utm_medium=referral&utm_campaign=pumpfun-bonkfun-bot) add-on sends transactions through bloXroute's staked relay, and Chainstack offers the [Yellowstone gRPC Geyser plugin](https://docs.chainstack.com/docs/yellowstone-grpc-geyser-plugin?utm_source=github&utm_medium=referral&utm_campaign=pumpfun-bonkfun-bot) for streaming updates.
 
 ## IDLs
 
-The IDLs in [`idl/`](idl/) are vendored; don't hand-edit them.
-
-- `pump_fun_idl.json`, `pump_swap_idl.json`, `pump_fees.json` — `pump.json`, `pump_amm.json` and `pump_fees.json` from [pump-fun/pump-public-docs](https://github.com/pump-fun/pump-public-docs), upstream commit `8109141`. To refresh, copy them over and note the upstream commit in your commit message.
-- `raydium_launchlab_idl.json` — LaunchLab's on-chain IDL account.
-- `raydium_cpmm_idl.json` — `raydium_cpmm/raydium_cp_swap.json` from [raydium-io/raydium-idl](https://github.com/raydium-io/raydium-idl), commit `e7e0c96`; used only to name Raydium CPMM errors.
-
-The `buy_v2` / `sell_v2` account lists in the IDL are complete. The **legacy** `buy` / `sell` lists miss accounts the program requires, so check anything outside v2 against a recent successful transaction. [docs/pumpfun-protocol.md](docs/pumpfun-protocol.md) covers this and the other protocol details: account layouts, quote mints and fee recipients.
+The IDLs in [`idl/`](idl/) are vendored from [pump-fun/pump-public-docs](https://github.com/pump-fun/pump-public-docs), [raydium-io/raydium-idl](https://github.com/raydium-io/raydium-idl) and LaunchLab's on-chain IDL account; don't hand-edit them. Some pump.fun account lists in them are incomplete: [docs/pumpfun-protocol.md](docs/pumpfun-protocol.md) has the full ones, and where each IDL comes from.
 
 ## Contributing
 
 Maintainers are listed in [MAINTAINERS.md](MAINTAINERS.md). Open an issue for feedback or bugs.
 
-Lint and format only the files you changed; the repo has a known backlog of older `ruff` errors. `uv sync` installs `ruff`.
-
-```bash
-uv run ruff check --fix path/to/changed.py
-uv run ruff format path/to/changed.py
-```
-
-Test your change with a cookbook script before you run a bot with real funds.
+Lint and format only the files you changed (`uv run ruff check --fix` and `uv run ruff format`); the repo has a known backlog of older errors. Test your change with a cookbook script before you run a bot with real funds.
