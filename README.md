@@ -341,4 +341,4 @@ The IDLs in [`idl/`](idl/) are vendored from [pump-fun/pump-public-docs](https:/
 
 Maintainers are listed in [MAINTAINERS.md](MAINTAINERS.md). Open an issue for feedback or bugs.
 
-Lint and format only the files you changed (`uv run ruff check --fix` and `uv run ruff format`); the repo has a known backlog of older errors. Test your change with a cookbook script before you run a bot with real funds.
+Lint and format only the files you changed (`uv run ruff check --fix <paths>` and `uv run ruff format <paths>`); the repo has a known backlog of older errors. Test your change with a cookbook script before you run a bot with real funds.
