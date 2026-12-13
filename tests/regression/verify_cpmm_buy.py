@@ -430,6 +430,7 @@ class _StubClient:
         _mint: Pubkey,
         _quote_mint: Pubkey,
         destination: Pubkey,
+        _block0_fee: object = None,
     ) -> TradeDeltas:
         self.destination = destination
         return _deltas(1_000_000_000, None)

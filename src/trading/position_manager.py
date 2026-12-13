@@ -46,6 +46,7 @@ from trading.base import PendingBuy, TradeResult
 from trading.platform_aware import (
     PlatformAwareSeller,
     landed_sale,
+    log_block0_fee,
     log_deltas,
     read_deltas,
 )
@@ -464,16 +465,23 @@ class PositionManager:
             slot: The slot the buy landed in; balance reads refuse a node behind it
         """
         quote_mint = normalize_quote_mint(token_info.quote_mint)
+        parser = getattr(self.platform_implementations, "event_parser", None)
         deltas = await self.solana_client.get_trade_deltas(
             sent.tx_signature,
             self.wallet.pubkey,
             token_info.mint,
             quote_mint,
             pending.quote_destination,
+            block0_fee=(
+                None
+                if parser is None
+                else lambda logs: parser.block0_fee_raw(logs, token_info.mint)
+            ),
         )
         if deltas is None or deltas.tokens_raw <= 0:
             return await self._buy_from_balance(token_info, sent, pending, label, slot)
         log_deltas("Buy", token_info, deltas)
+        log_block0_fee(token_info, deltas)
         tokens_raw = deltas.tokens_raw
         spent = (
             deltas.venue_quote_raw

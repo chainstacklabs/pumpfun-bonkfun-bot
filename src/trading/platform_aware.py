@@ -289,6 +289,7 @@ async def read_deltas(
     wallet: Pubkey,
     token_info: TokenInfo,
     venue_account: Pubkey | str | None = None,
+    block0_fee: Callable[[list[str]], int] | None = None,
 ) -> TradeDeltas | None:
     """What a landed trade did to the wallet; None when it can't be read.
 
@@ -302,11 +303,29 @@ async def read_deltas(
             token_info.mint,
             normalize_quote_mint(token_info.quote_mint),
             venue_account,
+            block0_fee,
         )
     except Exception as e:
         logger.warning(f"Could not read transaction {str(signature)[:16]}...: {e}")
         logger.debug("Reading the transaction failed", exc_info=True)
         return None
+
+
+def log_block0_fee(token_info: TokenInfo, deltas: TradeDeltas) -> None:
+    """Say so when a trade landed in the coin's creation slot and paid its tax."""
+    if not deltas.block0_fee_raw:
+        return
+    quote_mint = normalize_quote_mint(token_info.quote_mint)
+    label = quote_symbol(quote_mint)
+    try:
+        unit = quote_units_per_token(quote_mint)
+        amount = f"{deltas.block0_fee_raw / unit:.9f} {label}"
+    except ValueError:
+        amount = f"{deltas.block0_fee_raw} raw {label}"
+    logger.info(
+        f"{token_info.symbol} landed in its creation slot and paid the block 0 "
+        f"tax: {amount} (included in the protocol fees above)"
+    )
 
 
 def log_deltas(side: str, token_info: TokenInfo, deltas: TradeDeltas) -> None:
@@ -419,6 +438,7 @@ class PlatformAwareBuyer(Trader):
         curve_refresh_budget: float = 2.0,
         *,
         trust_create_event: bool = True,
+        block0_tax_bps: Callable[[], int | None] | None = None,
     ):
         """Initialize platform-aware token buyer.
 
@@ -443,12 +463,18 @@ class PlatformAwareBuyer(Trader):
                 state_from_event, so extreme_fast_mode makes zero RPC calls
                 between detection and submission. False forces the refresh for
                 every listener.
+            block0_tax_bps: The pump.fun block 0 tax rate now, read with no RPC
+                call; a pump.fun curve buy's cost cap makes room for it, so a
+                buy landing in the coin's creation slot is not refused for its
+                tax. None leaves the cap as it was (`trade.block0: skip`); a
+                rate it answers None for, not read yet, refuses such a buy.
         """
         self.client = client
         self.wallet = wallet
         self.priority_fee_manager = priority_fee_manager
         self.amount = amount
         self.slippage = slippage
+        self.block0_tax_bps = block0_tax_bps
         self.max_retries = max_retries
         self.extreme_fast_mode = extreme_fast_mode
         self.extreme_fast_token_amount = extreme_fast_token_amount
@@ -473,6 +499,22 @@ class PlatformAwareBuyer(Trader):
         """
         return self.quote_amounts.get(quote_mint)
 
+    def _block0_tax_fraction(
+        self, token_info: TokenInfo, venue: object
+    ) -> float | None:
+        """The share of the spend a pump.fun curve buy may owe as block 0 tax.
+
+        None when the buy needs the rate and none has been read yet.
+        """
+        if (
+            self.block0_tax_bps is None
+            or token_info.platform != Platform.PUMP_FUN
+            or not isinstance(venue, CurveMarket)
+        ):
+            return 0.0
+        bps = self.block0_tax_bps()
+        return None if bps is None else bps / 10_000
+
     async def execute(self, token_info: TokenInfo) -> TradeResult:
         """Execute buy operation using platform-specific implementations.
 
@@ -481,6 +523,79 @@ class PlatformAwareBuyer(Trader):
         it may have landed (a send that failed ambiguously, say on a read
         timeout, included). A pre-send skip (quote gate, unreadable curve) has
         none.
+
+        A pump.fun curve buy that reverted is sent once more when the curve now
+        names another creator: a fee-sharing setup can move it after the coin
+        was detected, and a buy built for the old one reverts with
+        ConstraintSeeds (2006) on `creator_vault`. A reverted buy moved nothing,
+        so sending again is safe. A resend that sends nothing (its own curve
+        read failed, say) leaves the first buy's revert as the outcome.
+        """
+        result = await self._execute_once(token_info)
+        if (
+            result.failure_reason is TradeFailureReason.REVERTED
+            and token_info.platform is Platform.PUMP_FUN
+            and await self._creator_moved(token_info, result)
+        ):
+            retry = await self._execute_once(token_info, creator_known=True)
+            if retry.tx_signature is None:
+                # Nothing went out: the first buy's revert is still the outcome.
+                logger.warning(
+                    f"Not resending the {token_info.symbol} buy: {retry.error_message}"
+                )
+                return result
+            result = retry
+        return result
+
+    async def _creator_moved(
+        self, token_info: TokenInfo, reverted: TradeResult
+    ) -> bool:
+        """Whether the curve names another creator than the reverted buy used.
+
+        On True, `token_info` carries the curve's creator and creator vault.
+        False for a buy that went to the AMM pool, or when the curve cannot be
+        read within `curve_refresh_budget`, a slow answer included.
+        """
+        curve = get_platform_implementations(
+            token_info.platform, self.client
+        ).curve_market
+        if reverted.venue != curve.name:
+            return False
+        try:
+            # The retry's own budget only bounds failed reads; a slow answer
+            # would send the buy again later than the budget allows.
+            async with asyncio.timeout(self.curve_refresh_budget):
+                pool_state, _ = await _read_pool_state_with_retry(
+                    curve.curve_manager,
+                    curve.pool_address(token_info),
+                    mint=token_info.mint,
+                    budget_seconds=self.curve_refresh_budget,
+                )
+        except Exception as e:  # noqa: BLE001 - the revert stands
+            logger.warning(
+                f"Could not read {token_info.symbol}'s curve after the buy "
+                f"reverted: {e}"
+            )
+            return False
+        built_for = token_info.creator
+        _refresh_creator(token_info, pool_state, curve.address_provider)
+        if token_info.creator == built_for:
+            return False
+        logger.warning(
+            f"Buy of {token_info.symbol} reverted ({reverted.error_message}): it "
+            f"was built for creator {built_for}, and the curve now names "
+            f"{token_info.creator}. Sending it once more."
+        )
+        return True
+
+    async def _execute_once(
+        self, token_info: TokenInfo, *, creator_known: bool = False
+    ) -> TradeResult:
+        """One attempt of `execute`: build, send and confirm a buy.
+
+        `creator_known` keeps `token_info`'s creator over the pre-buy curve
+        read's: that read can come from a node behind the one that showed the
+        creator move, and would build the buy for the old creator again.
         """
         # Set once the buy is sent: from then on a failure is not "nothing
         # happened".
@@ -510,7 +625,9 @@ class PlatformAwareBuyer(Trader):
                 # sits between detection and submission. Otherwise refresh or
                 # skip.
                 if not self._can_skip_refresh(token_info):
-                    skip_reason = await self._refresh_curve_state(token_info, curve)
+                    skip_reason = await self._refresh_curve_state(
+                        token_info, curve, creator_known=creator_known
+                    )
                     if skip_reason is not None:
                         return TradeResult(
                             success=False,
@@ -533,7 +650,8 @@ class PlatformAwareBuyer(Trader):
                     "is_cashback_coin", token_info.is_cashback_coin
                 )
                 quote_mint = _refresh_quote_mint(token_info, pool_state)
-                _refresh_creator(token_info, pool_state, address_provider)
+                if not creator_known:
+                    _refresh_creator(token_info, pool_state, address_provider)
 
             # A quote asset with no configured amount cannot be traded: spending
             # `amount` of it would be a different order of magnitude.
@@ -625,8 +743,18 @@ class PlatformAwareBuyer(Trader):
                     token_amount * (1 - self.slippage) * 10**TOKEN_DECIMALS
                 )
             else:
+                tax = self._block0_tax_fraction(token_info, venue)
+                if tax is None:
+                    return TradeResult(
+                        success=False,
+                        platform=token_info.platform,
+                        error_message=(
+                            "pump.fun's block 0 tax rate is not read yet; not "
+                            "buying without room for it"
+                        ),
+                    )
                 max_quote_amount_raw = int(
-                    quote_amount * quote_unit * (1 + self.slippage)
+                    quote_amount * quote_unit * (1 + self.slippage) * (1 + tax)
                 )
                 token_amount_raw = int(token_amount * 10**TOKEN_DECIMALS)
 
@@ -700,12 +828,18 @@ class PlatformAwareBuyer(Trader):
             if status is ConfirmationStatus.SUCCESS:
                 logger.info(f"Buy transaction confirmed: {tx_signature}")
 
+                parser = implementations.event_parser
                 deltas = await read_deltas(
                     self.client,
                     tx_signature,
                     self.wallet.pubkey,
                     token_info,
                     venue_account=quote_destination,
+                    block0_fee=(
+                        None
+                        if parser is None
+                        else lambda logs: parser.block0_fee_raw(logs, token_info.mint)
+                    ),
                 )
                 # The fill is what the venue took in, protocol fees left out:
                 # exits measure from it. What the wallet paid is in `deltas`.
@@ -713,6 +847,7 @@ class PlatformAwareBuyer(Trader):
                 if deltas is not None and deltas.tokens_raw > 0:
                     tokens_raw, quote_spent = deltas.tokens_raw, deltas.venue_quote_raw
                     log_deltas("Buy", token_info, deltas)
+                    log_block0_fee(token_info, deltas)
                 else:
                     deltas = None
 
@@ -938,7 +1073,7 @@ class PlatformAwareBuyer(Trader):
         )
 
     async def _refresh_curve_state(
-        self, token_info: TokenInfo, curve: CurveMarket
+        self, token_info: TokenInfo, curve: CurveMarket, *, creator_known: bool = False
     ) -> str | None:
         """Refresh mayhem/cashback/creator/quote_mint/token program from chain.
 
@@ -950,6 +1085,7 @@ class PlatformAwareBuyer(Trader):
 
         Args:
             token_info: Token information, mutated in place on success
+            creator_known: Keep `token_info`'s creator, as in `_execute_once`
 
         Returns:
             None on success; on failure a reason to skip the buy, since a buy
@@ -990,7 +1126,8 @@ class PlatformAwareBuyer(Trader):
         token_info.transfer_fee_bps = pool_state.get(
             "transfer_fee_bps", token_info.transfer_fee_bps
         )
-        _refresh_creator(token_info, pool_state, address_provider)
+        if not creator_known:
+            _refresh_creator(token_info, pool_state, address_provider)
         self._apply_token_program(token_info, fresh_token_program, address_provider)
         return None
 

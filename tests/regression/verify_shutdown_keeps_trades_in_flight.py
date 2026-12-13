@@ -117,6 +117,8 @@ from core.trade_deltas import TradeDeltas  # noqa: E402
 from core.wallet import Wallet  # noqa: E402
 from interfaces.core import ConfirmationStatus, Platform, TokenInfo  # noqa: E402
 from platforms import PlatformImplementations  # noqa: E402
+from platforms.pumpfun.address_provider import PumpFunAddresses  # noqa: E402
+from platforms.pumpfun.block0_tax import GLOBAL_LEN_WITH_TAX  # noqa: E402
 from trading import platform_aware, position_manager, universal_trader  # noqa: E402
 from trading.base import PendingBuy, TradeResult  # noqa: E402
 from trading.position_manager import PositionManager  # noqa: E402
@@ -210,7 +212,12 @@ class _Client:
         self.block_height = 0
         self.height_error: Exception | None = None
         self.details: dict[str, tuple[int | None, int | None]] = {}
-        self.accounts: dict[Pubkey, SimpleNamespace] = {}
+        # pump.fun's Global, with its block 0 tax rate: a `pay` buy needs it.
+        self.accounts: dict[Pubkey, SimpleNamespace] = {
+            PumpFunAddresses.GLOBAL: SimpleNamespace(
+                data=bytes(GLOBAL_LEN_WITH_TAX - 8) + (100).to_bytes(8, "little")
+            )
+        }
         self.fresh: set[Pubkey] = set()
         self.unreadable: set[Pubkey] = set()
         # The slot the answering node has reached; accounts in `behind` are

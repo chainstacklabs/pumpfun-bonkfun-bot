@@ -36,6 +36,7 @@ For a step-by-step guide, see [Solana: Creating a trading and sniping pump.fun b
 - **Four listeners:** `logs`, `blocks`, Geyser gRPC and `shreds`, which sees a coin before it executes.
 - **Entries:** new coins on their bonding curve, or coins as they graduate to PumpSwap or Raydium CPMM.
 - **[Extreme fast mode](#extreme-fast-mode):** no RPC call between detecting a coin and sending the buy.
+- **pump.fun block 0 tax:** pay it and land in the creation slot, or skip that slot.
 - **Exits:** take profit and stop loss, time-based, or manual hold; [several positions at once](#several-positions-at-once).
 - **[Positions survive a restart](#positions-survive-a-restart):** pending buys are resolved from their signatures; `pump_bot_positions` shows them and can sell them all.
 - **[Any quote asset](#non-sol-quote-assets):** SOL, USDC, or the tokenized stocks StonkFun coins trade in.
@@ -129,10 +130,11 @@ Main fields in `trades/trades.log`:
 - `price` — for a buy, the fill price that take profit and stop loss count from; for a sell, the price per token received.
 - `quote_amount` — what the wallet received, negative when it spent, protocol fees included.
 - `network_fee_sol`, `rent_deposit_sol`, `rent_refund_sol` — the transaction fee, and rent paid into or returned from token accounts.
+- `block0_fee` — the part of `quote_amount` that was pump.fun's block 0 tax; 0 unless the trade landed in the coin's creation slot.
 - `pnl` — on a sell, that sale's realized profit or loss in the quote asset.
 - `from_chain: false` — the transaction couldn't be read in time, so the figures are estimates.
 
-Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts isn't a loss, since cleanup returns it; rent for one it can't close, such as pump.fun's creator fee vault, is. When a bot stops, it prints a session summary (trades, exit reasons, PnL per quote asset, fees, rent, positions left) and appends it to `trades/sessions.log`.
+Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts isn't a loss, since cleanup returns it; rent for one it can't close, such as pump.fun's creator fee vault, is. When a bot stops, it prints a session summary (trades, exit reasons, PnL per quote asset, fees including those of reverted transactions, burns and closes, rent, positions left) and appends it to `trades/sessions.log`.
 
 ## Configuration reference
 
@@ -162,6 +164,7 @@ Usually the bot then makes no RPC call between detecting a coin and sending the 
 
 - `curve_refresh_budget` (seconds, default 2.0) — how long that read may take before the bot skips the coin. Raise it to buy more coins on a slow endpoint; lower it to skip faster.
 - `trust_create_event` (default `true`) — set `false` to always read the curve first.
+- `block0` (default `pay`) — a pump.fun buy that lands in the coin's creation slot pays pump.fun's block 0 tax. `pay` sends at once, pays it and leaves room for it in the buy's cost cap; `skip` waits up to 2 seconds for a later slot to avoid it. This mode is what usually reaches the creation slot. See [docs/pumpfun-protocol.md](docs/pumpfun-protocol.md#block-0-tax).
 
 A coin that has already graduated trades in its pool: PumpSwap for pump.fun, Raydium CPMM for LaunchLab. This mode skips such coins, because a pool buy is sized from the pool. With the mode off, the bot buys them there for exactly the configured amount.
 

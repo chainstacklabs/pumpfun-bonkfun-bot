@@ -62,6 +62,10 @@ trade:
   # zero-RPC path above.
   trust_create_event: true
 
+  # A buy landing in the coin's creation slot pays pump.fun's block 0 tax.
+  # "pay": send at once and pay it. "skip": wait for the next slot first.
+  block0: pay
+
 # Priority fees: transaction speed vs cost.
 # Note: dynamic mode costs an extra RPC call, which slows the buy.
 priority_fees:

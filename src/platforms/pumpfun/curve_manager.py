@@ -318,6 +318,10 @@ class PumpFunCurveManager(CurveManager):
             "is_cashback_coin": decoded_curve_state.get("is_cashback_coin", False),
             "is_holder_reward": decoded_curve_state.get("is_holder_reward", False),
             "creator_fee_bps": decoded_curve_state.get("creator_fee_bps", 0),
+            # Both read as zero on a curve the block 0 tax upgrade has not grown
+            # yet; such a curve is never taxed.
+            "created_at_slot": decoded_curve_state.get("created_at_slot", 0),
+            "tax_exempt_creator": decoded_curve_state.get("tax_exempt_creator"),
             "quote_mint": quote_mint,
             "is_sol_paired": is_sol_paired(quote_mint),
         }

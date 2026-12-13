@@ -144,6 +144,7 @@ def _chain_fields(deltas: TradeDeltas | None, quote_mint: object) -> dict:
             "rent_deposit_sol": None,
             "rent_refund_sol": None,
             "other_sol": None,
+            "block0_fee": None,
         }
     return {
         "from_chain": True,
@@ -159,4 +160,7 @@ def _chain_fields(deltas: TradeDeltas | None, quote_mint: object) -> dict:
         "rent_refund_sol": lamports_to_sol(deltas.rent_refunded_lamports),
         # Non-SOL quote only: other SOL the trade moved, negative when spent.
         "other_sol": lamports_to_sol(deltas.other_lamports),
+        # The part of quote_amount that was a launchpad's block 0 tax, in quote
+        # units; 0 for a trade that paid none.
+        "block0_fee": (deltas.block0_fee_raw / unit if unit is not None else None),
     }
