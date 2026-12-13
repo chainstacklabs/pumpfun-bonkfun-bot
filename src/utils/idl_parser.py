@@ -11,6 +11,7 @@ import base58
 DISCRIMINATOR_SIZE = 8
 PUBLIC_KEY_SIZE = 32
 STRING_LENGTH_PREFIX_SIZE = 4
+VEC_LENGTH_PREFIX_SIZE = 4
 ENUM_DISCRIMINATOR_SIZE = 1
 OPTION_PREFIX_SIZE = 1
 
@@ -258,8 +259,10 @@ class IDLParser:
                 except Exception as e:
                     if self.verbose:
                         print(f"Error decoding field {field['name']}: {e}")
-                    # Don't return None here, continue with other fields
-                    continue
+                    # Every later field would be read from the wrong offset:
+                    # keep the fields decoded so far and stop. An older,
+                    # shorter event ends here too.
+                    break
 
             return {"event_name": event_name_actual, "fields": event_fields}
 
@@ -517,6 +520,8 @@ class IDLParser:
                 return self._decode_defined_type(data, offset, type_name)
             if "array" in type_def:
                 return self._decode_array(data, offset, type_def["array"])
+            if "vec" in type_def:
+                return self._decode_vec(data, offset, type_def["vec"])
             if "option" in type_def:
                 return self._decode_option(data, offset, type_def["option"])
 
@@ -544,6 +549,18 @@ class IDLParser:
             value, offset = self._decode_type(data, offset, element_type)
             array_data.append(value)
         return array_data, offset
+
+    def _decode_vec(
+        self, data: bytes, offset: int, element_type: str | dict
+    ) -> tuple[list[Any], int]:
+        """Decode Borsh's variable-length vec: a u32 count, then the elements."""
+        (count,) = struct.unpack_from("<I", data, offset)
+        offset += VEC_LENGTH_PREFIX_SIZE
+        values = []
+        for _ in range(count):
+            value, offset = self._decode_type(data, offset, element_type)
+            values.append(value)
+        return values, offset
 
     def _decode_primitive(
         self, data: bytes, offset: int, type_name: str

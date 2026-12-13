@@ -55,6 +55,11 @@ _MIGRATE_POOL_ACCOUNT_INDEX = 9
 _MIGRATE_V2_QUOTE_MINT_ACCOUNT_INDEX = 3
 _MIGRATE_V2_POOL_ACCOUNT_INDEX = 10
 
+# pump-fees `create_fee_sharing_config`, from idl/pump_fees.json: its
+# discriminator, and the index of the coin's mint among its accounts.
+_CREATE_FEE_SHARING_CONFIG_DISCRIMINATOR = bytes([195, 78, 86, 76, 111, 52, 251, 213])
+_FEE_SHARING_MINT_ACCOUNT_INDEX = 4
+
 # The log lines pump.fun writes for its two migration instructions, at any
 # invocation depth. Matched whole, like CREATE_INSTRUCTION_LOGS below.
 MIGRATE_INSTRUCTION_LOGS = (
@@ -417,6 +422,62 @@ class PumpFunEventParser(EventParser):
         except Exception:
             logger.exception("Failed to parse token creation from logs")
             return None
+
+    def block0_fee_raw(self, logs: list[str], mint: Pubkey) -> int:
+        """The block 0 tax a landed trade of `mint` paid, in raw quote units.
+
+        Summed over the `TradeEvent`s pump.fun itself emitted for `mint`; the
+        tax is part of each event's `fee`, not added to it. 0 when no event
+        carries it, as on a trade outside the coin's creation slot.
+        """
+        from_program = self._emitted_by_program(logs)
+        total = 0
+        for index, log in enumerate(logs):
+            if not log.startswith("Program data: "):
+                continue
+            if from_program is not None and not from_program[index]:
+                continue
+            try:
+                data = base64.b64decode(log.split("Program data: ", 1)[1].strip())
+            except (ValueError, TypeError):
+                continue
+            event = self._idl_parser.decode_event_data(data, "TradeEvent")
+            fields = (event or {}).get("fields", {})
+            if str(fields.get("mint")) == str(mint):
+                total += int(fields.get("block0_fee") or 0)
+        return total
+
+    def apply_creator_changes(
+        self,
+        token_info: TokenInfo,
+        instructions: Sequence[tuple[bytes, bytes, bytes]],
+        account_keys: Sequence[bytes],
+    ) -> None:
+        """Take the creator from a fee-sharing setup in the creating transaction.
+
+        `create_fee_sharing_config` for the coin moves `BondingCurve.creator`
+        to the coin's sharing-config PDA as it runs. The log listeners read
+        that from `MigrateBondingCurveCreatorEvent`; before execution there are
+        no logs, but the instruction names the mint. Only a top-level call is
+        visible: one made through another program is missed.
+        """
+        fee_program = bytes(PumpFunAddresses.FEE_PROGRAM)
+        mint = bytes(token_info.mint)
+        for program, data, accounts in instructions:
+            if program != fee_program or not data.startswith(
+                _CREATE_FEE_SHARING_CONFIG_DISCRIMINATOR
+            ):
+                continue
+            if len(accounts) <= _FEE_SHARING_MINT_ACCOUNT_INDEX:
+                continue
+            key_index = accounts[_FEE_SHARING_MINT_ACCOUNT_INDEX]
+            if key_index >= len(account_keys) or bytes(account_keys[key_index]) != mint:
+                continue
+            creator = PumpFunAddresses.find_sharing_config(token_info.mint)
+            token_info.creator = creator
+            token_info.creator_vault = self._derive_creator_vault(creator)
+            logger.debug(f"Creator moves to the fee-sharing config: {creator}")
+            return
 
     def _emitted_by_program(self, logs: list[str]) -> list[bool] | None:
         """Flag, per log line, whether pump.fun's own invocation emitted it.

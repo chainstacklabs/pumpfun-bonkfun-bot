@@ -22,6 +22,18 @@ temporary folder:
   F. At shutdown the trader reports the positions its file still holds and
      the buys still pending there; a position sold and waiting for its close,
      or a pending buy cleared as never landed, counts as neither.
+  G. Fees no trade row carries count too: a transaction the client signed
+     that reverts, whichever confirmation path saw it, and a burn or account
+     close that landed. Each counts once, however often it is checked; a
+     revert already read to name its error is not read again, and one that
+     was not is read in the background, counted as unread until then, so no
+     caller waits on it, and closing the client lets such a read land first;
+     a later check that reads one still unread fills it in, and a close
+     confirmed by reading its transaction counts that read's fee without
+     reading it again. One signed in an
+     earlier run, resolved now, does not count; an unreadable fee stays unread
+     and out of the sum. The summary's
+     network fees include them and say how much of it they are.
 
 Usage:
     uv run tests/regression/verify_session_summary.py
@@ -36,6 +48,7 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -44,14 +57,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import base58  # noqa: E402
 from _fakes import _report  # noqa: E402
+from solders.hash import Hash  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
 
 from cleanup.manager import AccountCleanupManager  # noqa: E402
+from core.client import SolanaClient  # noqa: E402
 from core import session  # noqa: E402
 from core.pubkeys import TOKEN_PROGRAM, USDC_MINT, WSOL_MINT, quote_symbol  # noqa: E402
 from core.trade_deltas import TradeDeltas  # noqa: E402
-from interfaces.core import Platform, TokenInfo  # noqa: E402
+from interfaces.core import ConfirmationStatus, Platform, TokenInfo  # noqa: E402
 from trading import trade_log  # noqa: E402
 from trading.base import PendingBuy, TradeResult  # noqa: E402
 from trading.pnl import SalePnl  # noqa: E402
@@ -226,6 +241,9 @@ class _CloseClient:
     async def confirm_transaction(self, *_a: object, **_k: object) -> bool:
         return True
 
+    def record_untraded_fee(self, signature: str) -> None:
+        session.current().add_fee(signature, 5_000)
+
 
 def check_d_closes() -> bool:
     print("D: each account close counts with the rent it returned.")
@@ -244,6 +262,263 @@ def check_d_closes() -> bool:
     if (s.closes, s.rent_closed_sol) != (1, RENT / SOL):
         problems.append(f"closes {s.closes}, rent back {s.rent_closed_sol}")
     return _report(problems)
+
+
+class _Rpc:
+    """A client's RPC answers: a reverted transaction per signature, or none."""
+
+    def __init__(self, fees: dict[str, int | None], slow: str = "") -> None:
+        self.fees = fees
+        self.slow = slow
+        self.reads: list[str] = []
+
+    async def get_transaction(self, signature: str, **_k: object) -> dict | None:
+        self.reads.append(signature)
+        if signature == self.slow:
+            await asyncio.sleep(SLOW_READ)
+        fee = self.fees.get(signature)
+        if fee is None:
+            return None
+        return {
+            "meta": {"err": {"InstructionError": [0, {"Custom": 2006}]}, "fee": fee}
+        }
+
+    async def status(self, _body: dict, **_k: object) -> dict:
+        return {
+            "result": {
+                "value": [
+                    {"slot": 1, "confirmationStatus": "confirmed", "err": {"x": 1}}
+                ]
+            }
+        }
+
+
+SLOW_READ = 0.3
+
+
+def _client(rpc: _Rpc) -> SolanaClient:
+    client = SolanaClient.__new__(SolanaClient)
+    client._fee_reads = set()  # noqa: SLF001
+    client._blockhash_updater_task = None  # noqa: SLF001
+    client._client = None  # noqa: SLF001
+    client._session = None  # noqa: SLF001
+    client._get_transaction_result = rpc.get_transaction  # noqa: SLF001
+    client.post_rpc = rpc.status
+    return client
+
+
+async def _signed_by_client() -> str:
+    """Sign through `build_and_send_transaction`, as the bot does."""
+
+    class _Node:
+        async def send_transaction(self, transaction: object, _opts: object) -> object:
+            return SimpleNamespace(value=transaction.signatures[0])
+
+    class _Limiter:
+        async def acquire(self) -> None:
+            return None
+
+    client = SolanaClient.__new__(SolanaClient)
+    client._client = _Node()  # noqa: SLF001
+    client._cached_blockhash = Hash.default()  # noqa: SLF001
+    client._cached_last_valid_block_height = 1  # noqa: SLF001
+    client._blockhash_lock = asyncio.Lock()  # noqa: SLF001
+    client._rate_limiter = _Limiter()  # noqa: SLF001
+
+    async def get_client() -> _Node:
+        return client._client  # noqa: SLF001
+
+    client.get_client = get_client
+    signature = await client.build_and_send_transaction([], Keypair(), max_retries=1)
+    return str(signature)
+
+
+def _revert_problems() -> list[str]:
+    """Reverts on every confirmation path, signed here, earlier or unreadable."""
+    problems = []
+    session.start("bot-seven")
+    tally = session.current()
+    signed = asyncio.run(_signed_by_client())
+    if not tally.wants_fee(signed):
+        problems.append("a transaction the client signed is not this session's")
+    named, status, unread, earlier = "named", "status", "unread", "earlier"
+    for signature in (named, status, unread):
+        tally.note_signed(signature)
+    rpc = _Rpc(
+        {signed: 7_000, named: 11_000, status: 13_000, earlier: 17_000}, slow=status
+    )
+    client = _client(rpc)
+
+    reads_to_name: list[int] = []
+    waited: list[float] = []
+    unread_meanwhile: list[int] = []
+
+    async def run() -> None:
+        # The status path, its error named from the transaction it read.
+        await client._name_status_revert(  # noqa: SLF001
+            named, {"InstructionError": [0, {"Custom": 2006}]}, None
+        )
+        reads_to_name.append(rpc.reads.count(named))
+        # Seen again by a later check: counted once.
+        await client.verify_transaction_status(named, on_revert=lambda _e: None)
+        await client.verify_transaction_status(signed, on_revert=lambda _e: None)
+        # A revert seen with no transaction read: its fee is read in the
+        # background, so the slow read holds nothing up.
+        started = monotonic()
+        await client.get_signature_outcome(status)
+        waited.append(monotonic() - started)
+        unread_meanwhile.append(tally.untraded_fees_unread)
+        client.record_untraded_fee(unread)
+        await client.get_signature_outcome(earlier)
+        # Shutdown closes the client: a fee still being read lands first.
+        await client.close()
+        # By now any background read has run: the naming read and the later
+        # check's own, no third one to count the fee.
+        reads_to_name.append(rpc.reads.count(named))
+
+    asyncio.run(run())
+    if reads_to_name != [1, 2]:
+        problems.append(
+            f"reads of a named revert, after naming and at shutdown: "
+            f"{reads_to_name}, want [1, 2]"
+        )
+    if waited[0] >= SLOW_READ:
+        problems.append(f"a revert check waited {waited[0]:.2f}s for its fee read")
+    if unread_meanwhile != [1]:
+        problems.append(f"a fee being read counted {unread_meanwhile}, want unread")
+    if earlier in rpc.reads:
+        problems.append("read the fee of a transaction signed in an earlier run")
+    want = (7_000 + 11_000 + 13_000) / SOL
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (4, 1) or abs(tally.untraded_fees_sol - want) > 1e-15:  # noqa: PLR2004
+        problems.append(
+            f"counted {got[0]} ({got[1]} unread), {tally.untraded_fees_sol} SOL; "
+            f"want 4 (1 unread), {want}"
+        )
+    return problems + _summary_problems(tally, want)
+
+
+def _summary_problems(tally: session.Session, want: float) -> list[str]:
+    """The costs line and sessions.log include the untraded fees."""
+    problems = []
+    tally.network_fees_sol = 2 / SOL
+    line = next(
+        x for x in tally.lines(held=0, pending=0) if x.startswith("Session costs")
+    )
+    total = f"network fees {(2 / SOL) + want:.6f} SOL"
+    share = f"({want:.6f} of it on 4 transaction(s) that traded nothing"
+    if total not in line or share not in line or "1 unread" not in line:
+        problems.append(f"costs line: {line}")
+    logged = tally.as_dict(held=0, pending=0)["network_fees_sol"]
+    if abs(logged - (2 / SOL + want)) > 1e-15:  # noqa: PLR2004
+        problems.append("sessions.log network_fees_sol leaves them out")
+    return problems
+
+
+def _close_problems() -> list[str]:
+    """A landed close counts its fee only when signed this session."""
+    problems = []
+    session.start("bot-eight")
+    mint, owner = Pubkey.new_unique(), Pubkey.new_unique()
+    wallet = SimpleNamespace(
+        pubkey=owner, keypair=None, get_associated_token_address=lambda *_a: owner
+    )
+    asyncio.run(
+        AccountCleanupManager(
+            _CloseClient(mint, owner), wallet, priority_fee_manager=None
+        ).cleanup_ata(mint, TOKEN_PROGRAM, after_slot=1)
+    )
+    s = session.current()
+    if (s.untraded_transactions, s.untraded_fees_sol) != (0, 0.0):
+        problems.append("a close not signed this session was counted")
+    session.start("bot-nine")
+    session.current().note_signed("closed")
+    asyncio.run(
+        AccountCleanupManager(
+            _CloseClient(mint, owner), wallet, priority_fee_manager=None
+        ).cleanup_ata(mint, TOKEN_PROGRAM, after_slot=1)
+    )
+    s = session.current()
+    if (s.untraded_transactions, s.untraded_fees_sol) != (1, 5_000 / SOL):
+        problems.append(f"a landed close counted {s.untraded_transactions}")
+    return problems
+
+
+def _settle_problems() -> list[str]:
+    """A fee left unread is filled in by a later check that reads it."""
+    session.start("bot-ten")
+    tally = session.current()
+    tally.note_signed("late")
+    rpc = _Rpc({})
+    client = _client(rpc)
+
+    async def run() -> None:
+        client.record_untraded_fee("late")
+        await client.close()
+        rpc.fees["late"] = 19_000
+        for _ in range(2):
+            await client.verify_transaction_status("late", on_revert=lambda _e: None)
+
+    asyncio.run(run())
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (1, 0) or tally.untraded_fees_sol != 19_000 / SOL:
+        return [
+            f"a fee read later: counted {got[0]} ({got[1]} unread), "
+            f"{tally.untraded_fees_sol} SOL; want 1 (0 unread), {19_000 / SOL}"
+        ]
+    return []
+
+
+def _kept_fee_problems() -> list[str]:
+    """A close confirmed by reading its transaction counts that read's fee."""
+    session.start("bot-eleven")
+    tally = session.current()
+    tally.note_signed("closed")
+    reads: list[str] = []
+    client = _client(_Rpc({}))
+
+    async def read_once(signature: str, **_k: object) -> dict | None:
+        reads.append(signature)
+        if reads.count(signature) > 1:
+            return None
+        return {"meta": {"err": None, "fee": 5_000}}
+
+    client._get_transaction_result = read_once  # noqa: SLF001
+
+    async def run() -> list:
+        statuses = [
+            await client.verify_transaction_status("closed"),
+            await client.verify_transaction_status("not-ours"),
+        ]
+        client.record_untraded_fee("closed")
+        await client.close()
+        return statuses
+
+    statuses = asyncio.run(run())
+    problems = []
+    if statuses != [ConfirmationStatus.SUCCESS] * 2:
+        problems.append(f"confirmations read {statuses}")
+    got = (tally.untraded_transactions, tally.untraded_fees_unread)
+    if got != (1, 0) or tally.untraded_fees_sol != 5_000 / SOL:
+        problems.append(
+            f"a confirmed close: counted {got[0]} ({got[1]} unread), "
+            f"{tally.untraded_fees_sol} SOL; want 1 (0 unread), {5_000 / SOL}"
+        )
+    if reads.count("closed") != 1:
+        problems.append(f"a confirmed close was read {reads.count('closed')} times")
+    if tally._landed:  # noqa: SLF001
+        problems.append(f"fees held after counting: {tally._landed}")  # noqa: SLF001
+    return problems
+
+
+def check_g_untraded_fees() -> bool:
+    print("G: reverts, burns and closes count their fees, once each.")
+    return _report(
+        _revert_problems()
+        + _settle_problems()
+        + _kept_fee_problems()
+        + _close_problems()
+    )
 
 
 class _Lines(logging.Handler):
@@ -330,6 +605,7 @@ def main() -> int:
                 check_d_closes(),
                 check_e_report(),
                 check_f_trader_reports_what_is_left(),
+                check_g_untraded_fees(),
             ]
         finally:
             os.chdir(cwd)

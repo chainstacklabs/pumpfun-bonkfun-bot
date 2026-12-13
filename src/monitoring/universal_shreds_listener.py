@@ -335,6 +335,19 @@ class UniversalShredsListener(BaseTokenListener):
                 token_info = self._parse_with_any(parsers, instruction, keys)
                 if token_info:
                     token_info.creation_slot = update.deshred_transaction.slot or None
+                    self.platform_parsers[token_info.platform].apply_creator_changes(
+                        token_info,
+                        [
+                            (
+                                bytes(keys[ix.program_id_index]),
+                                bytes(ix.data),
+                                bytes(ix.accounts),
+                            )
+                            for ix in message.instructions
+                            if ix.program_id_index < len(keys)
+                        ],
+                        keys,
+                    )
                     return self._mark_trusted(token_info)
 
             return None
@@ -422,11 +435,14 @@ class UniversalShredsListener(BaseTokenListener):
 
         Other listeners leave `state_from_event` False on instruction-parsed
         pump.fun tokens, because `args.creator` is user-supplied and the program
-        may write something else into `BondingCurve.creator`. That has exactly
-        one cause, which the parser resolves: a holder-reward coin takes its
-        creator from a PDA of the mint, derivable without reading anything.
-        A LaunchLab launch names everything the buy needs as accounts or
-        arguments, and its parser already marks the token.
+        may write something else into `BondingCurve.creator`. Two causes are
+        visible in the creating transaction and resolved without a read: a
+        holder-reward coin takes its creator from a PDA of the mint (the
+        parser), and a fee-sharing setup in the same transaction moves it to
+        the sharing-config PDA (`apply_creator_changes`). A move in a later
+        transaction is not visible here; the buyer catches it when the buy
+        reverts. A LaunchLab launch names everything the buy needs as accounts
+        or arguments, and its parser already marks the token.
 
         Waiting for the curve or pool is not a safer fallback here — the account
         does not exist yet, so the choice is trading on this data or not trading.

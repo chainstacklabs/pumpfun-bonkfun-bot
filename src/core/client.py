@@ -32,6 +32,7 @@ from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
+from core import session
 from core.rpc_rate_limiter import TokenBucketRateLimiter
 from core.trade_deltas import TradeDeltas, paid_by, read_trade_deltas
 from interfaces.core import ConfirmationStatus
@@ -79,6 +80,12 @@ class _Deadline:
         """
         self.seconds = seconds
         self._expires_at = None if seconds is None else monotonic() + seconds
+
+    def left(self) -> float | None:
+        """Seconds left of the budget, 0 once spent; None without a deadline."""
+        if self._expires_at is None:
+            return None
+        return max(self._expires_at - monotonic(), 0.0)
 
     def expired(self) -> bool:
         """Check whether the budget is already spent.
@@ -226,6 +233,12 @@ def _revert_text(
         logger.warning(f"Could not name the error {err}: {e!r}")
         detail = None
     return f"{err}" + (f" ({detail})" if detail else "")
+
+
+def _fee_lamports(transaction: dict | None) -> int | None:
+    """The fee a `getTransaction` result shows; None when it shows none."""
+    fee = ((transaction or {}).get("meta") or {}).get("fee")
+    return fee if isinstance(fee, int) else None
 
 
 def _confirmed_error(response: object) -> object | None:
@@ -386,6 +399,7 @@ class SolanaClient:
         self._rate_limiter = TokenBucketRateLimiter(max_rps=max_rps)
         self._session: aiohttp.ClientSession | None = None
         self._session_lock = asyncio.Lock()
+        self._fee_reads: set[asyncio.Task] = set()
 
     async def start_blockhash_updater(self, interval: float = 5.0):
         """Start background task to update recent blockhash."""
@@ -434,6 +448,12 @@ class SolanaClient:
 
     async def close(self):
         """Close the client connection and stop the blockhash updater."""
+        # A fee still being read gets as long as one read may take; one that
+        # has not landed by then stays counted as unread.
+        if self._fee_reads:
+            await asyncio.wait(set(self._fee_reads), timeout=REVERT_NAME_BUDGET)
+        for task in self._fee_reads:
+            task.cancel()
         if self._blockhash_updater_task:
             self._blockhash_updater_task.cancel()
             try:
@@ -680,6 +700,7 @@ class SolanaClient:
             signer_keypair.pubkey(), instructions, [], recent_blockhash
         )
         transaction = VersionedTransaction(message, [signer_keypair])
+        session.current().note_signed(str(transaction.signatures[0]))
         if on_signed is not None:
             on_signed(transaction.signatures[0], last_valid_block_height)
 
@@ -882,6 +903,8 @@ class SolanaClient:
                         str(signature), status["err"], program
                     )
                 )
+            else:
+                self.record_untraded_fee(str(signature))
             return ConfirmationStatus.REVERTED, slot
         return ConfirmationStatus.SUCCESS, slot
 
@@ -987,10 +1010,13 @@ class SolanaClient:
 
         tx_err = result.get("meta", {}).get("err")
         if tx_err:
+            self.record_untraded_fee(signature, result)
             error = _revert_text(tx_err, transaction=result)
             self._report_revert(signature, error, on_revert)
             return ConfirmationStatus.REVERTED
 
+        # A close is counted after it is confirmed: spare it a second read.
+        session.current().keep_landed_fee(signature, _fee_lamports(result))
         return ConfirmationStatus.SUCCESS
 
     async def _name_status_revert(
@@ -1012,7 +1038,48 @@ class SolanaClient:
                 logger.warning(
                     f"Could not read {signature[:16]}... to name its error: {e!r}"
                 )
+        self.record_untraded_fee(signature, transaction)
         return _revert_text(err, transaction=transaction, venue=venue)
+
+    def record_untraded_fee(
+        self, signature: str, transaction: dict | None = None
+    ) -> None:
+        """Count a landed transaction's fee in the session when no trade row will.
+
+        For a revert, a burn or an account close: a trade row carries its own
+        fee. Only a transaction this session signed counts, once. Never waits:
+        without `transaction`, its `getTransaction` result, the fee is the one
+        `verify_transaction_status` read when it confirmed it, or else counts
+        as unread now and is read in the background, bounded by
+        `REVERT_NAME_BUDGET`; one not read by the time the session is reported
+        stays unread.
+        """
+        tally = session.current()
+        if transaction is not None:
+            lamports = _fee_lamports(transaction)
+        else:
+            lamports = tally.landed_fee(signature)
+        if transaction is not None or lamports is not None:
+            # Fills in a fee an earlier read left unread; counts a new one.
+            tally.settle_fee(signature, lamports)
+            tally.add_fee(signature, lamports)
+            return
+        if not tally.wants_fee(signature):
+            return
+        tally.add_fee(signature, None)
+        task = asyncio.create_task(self._read_fee(tally, signature))
+        self._fee_reads.add(task)
+        task.add_done_callback(self._fee_reads.discard)
+
+    async def _read_fee(self, tally: session.Session, signature: str) -> None:
+        try:
+            transaction = await self._get_transaction_result(
+                signature, budget_seconds=REVERT_NAME_BUDGET
+            )
+        except Exception as e:  # noqa: BLE001 - the fee stays unread
+            logger.debug(f"Could not read the fee of {signature[:16]}...: {e!r}")
+            return
+        tally.settle_fee(signature, _fee_lamports(transaction))
 
     @staticmethod
     def _report_revert(
@@ -1065,6 +1132,7 @@ class SolanaClient:
         mint: Pubkey,
         quote_mint: Pubkey | None,
         venue_account: Pubkey | str | None = None,
+        block0_fee: Callable[[list[str]], int] | None = None,
     ) -> TradeDeltas | None:
         """What a landed buy or sell did to the wallet, from its transaction.
 
@@ -1072,6 +1140,7 @@ class SolanaClient:
             quote_mint: The coin's quote asset, raw or normalized
             venue_account: As in `read_trade_deltas`: where a buy's quote
                 lands, to read its fill
+            block0_fee: As in `read_trade_deltas`
 
         Returns:
             The deltas; None when the transaction cannot be read within
@@ -1097,7 +1166,9 @@ class SolanaClient:
                 f"its amounts are not read"
             )
             return None
-        deltas = read_trade_deltas(result, wallet, mint, quote_mint, venue_account)
+        deltas = read_trade_deltas(
+            result, wallet, mint, quote_mint, venue_account, block0_fee
+        )
         if deltas is None:
             logger.warning(
                 f"Transaction {signature[:16]}... shows no token account of "
@@ -1210,8 +1281,23 @@ class SolanaClient:
                 break
 
             try:
-                await self._rate_limiter.acquire()
+                # A token is taken only when acquire returns, so giving up the
+                # wait costs none; a request sent after the deadline would.
+                try:
+                    await asyncio.wait_for(
+                        self._rate_limiter.acquire(), deadline.left()
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        f"RPC request {method} exceeded its {deadline} waiting "
+                        f"for the rate limiter"
+                    )
+                    break
                 session = await self._get_session()
+                # The wait can return after the deadline when the loop was busy.
+                if deadline.expired():
+                    logger.warning(f"RPC request {method} exceeded its {deadline}")
+                    break
 
                 async with session.post(
                     self.rpc_endpoint,

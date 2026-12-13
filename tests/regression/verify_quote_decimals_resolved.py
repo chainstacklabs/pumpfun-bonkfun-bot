@@ -303,11 +303,11 @@ def check_buy_resolves_amount_before_sizing() -> None:
             node
             for node in buyer.body
             if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
-            and node.name == "execute"
+            and node.name == "_execute_once"
         ),
         None,
     )
-    assert execute is not None, "PlatformAwareBuyer.execute not found"
+    assert execute is not None, "PlatformAwareBuyer._execute_once not found"
 
     calls = _called_names(execute)
     sizing = [ln for name, ln in calls if name == "quote_units_per_token"]

@@ -272,6 +272,52 @@ can still log a `CreatePoolEvent`.
   goes stale and a `creator_vault` derived from it reverts `ConstraintSeeds`
   (2006). Every path that reads the curve before a buy or sell takes the creator
   from that read; only the zero-RPC `extreme_fast_mode` buy trades on the event's.
+  A move in the creating transaction itself is still caught: the log listeners
+  read `MigrateBondingCurveCreatorEvent`, and `shreds` sees the top-level
+  `create_fee_sharing_config` naming the mint. A move in a later transaction is
+  caught after the fact: a pump.fun curve buy that reverts re-reads the curve
+  and is sent once more, for the new creator, only when that read lands within
+  `trade.curve_refresh_budget` and names another creator. A read that fails, is
+  too slow, or still shows the old creator leaves the revert standing.
+
+## Block 0 tax
+
+A trade that lands in a coin's creation slot pays an extra protocol fee, unless
+the trader is the coin's tax-exempt creator.
+
+- **The rate is `Global.block0_tax_bps`**, the last field of `Global` (bytes
+  1096..1104 of a 1104-byte account). pump.fun's docs have announced it as 0
+  while the chain charged more: read it from the account, never from the docs.
+- **It is added to the protocol fee.** A taxed trade's `TradeEvent` shows
+  `fee_basis_points` as the protocol rate plus the tax, and `block0_fee` as the
+  part of `fee` that was the tax, included in `fee`, not on top of it. The
+  creator fee is unchanged. It applies to buys and sells, on every curve trade
+  instruction.
+- **The curve says who is exempt and since when.** `BondingCurve` gained
+  `created_at_slot` (u64) and `tax_exempt_creator` (pubkey), 206 bytes in
+  all. `tax_exempt_creator` is the `creator` argument of `create`/`create_v2`,
+  so on a holder-reward coin it is the creator's wallet, not
+  `BondingCurve.creator`. A curve from before the upgrade reads both as zero
+  and is never taxed; its next trade grows it.
+- A trade is taxed when the slot it lands in is at most `created_at_slot` and
+  its user is not `tax_exempt_creator`. A bot can't know its landing slot in
+  advance, so `trade.block0` chooses: `pay` (default) sends at once and
+  raises the buy's `max_sol_cost` by the rate (`platforms/pumpfun/block0_tax.py`
+  reads it before trading and every minute after, every 2 seconds while no
+  read has landed, never on the buy path; a buy that needs it is refused until
+  one lands), so
+  the tax cannot make a buy revert `TooMuchSolRequired`; `skip` holds the buy
+  until the node reports a slot past the creation slot, polling it for at most
+  2 seconds. Release on a reading, never on elapsed time: slots often run
+  longer than their 200 ms target, and a timed wait releases while the
+  creation slot is still open. A buy sent when the wait gives up can still
+  land in the creation slot and pay the tax.
+- `TradeEvent` carries `shareholders: vec<Shareholder>` before its trailing
+  fields; a decoder without `vec` support misreads everything after it,
+  `block0_fee` included.
+- PumpSwap is not taxed. A `multi_hop_swap` through a curve in its creation
+  slot by a taxed wallet only routes on the leg that pays the protocol fee
+  (`MultiHopBlock0TaxLegRequired`, 6113).
 
 ## Holder reward coins
 

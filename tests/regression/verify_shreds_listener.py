@@ -35,6 +35,12 @@ What it pins:
    `extreme_fast_mode` submit without a curve read. Waiting is not a safer
    fallback: the account does not exist yet.
 
+7. **A fee-sharing setup in the creating transaction moves the creator.**
+   pump-fees `create_fee_sharing_config` rewrites `BondingCurve.creator` to the
+   coin's sharing-config PDA as it runs. Taking the creator from the create's
+   args builds a `creator_vault` the buy is rejected on (2006). The fixture's
+   curve held that PDA once it landed.
+
 Usage:
     uv run tests/regression/verify_shreds_listener.py
 """
@@ -65,6 +71,9 @@ from platforms.pumpfun.address_provider import PumpFunAddresses  # noqa: E402
 FIXTURE_DIR = PROJECT_ROOT / "cookbook" / "pumpfun" / "decode"
 HOLDER_REWARD_FIXTURE = FIXTURE_DIR / "raw_create_v2_holder_reward_from_deshred.json"
 ORDINARY_FIXTURE = FIXTURE_DIR / "raw_create_v2_ordinary_from_deshred.json"
+FEE_SHARING_FIXTURE = FIXTURE_DIR / "raw_create_v2_fee_sharing_from_deshred.json"
+ALL_FIXTURES = (HOLDER_REWARD_FIXTURE, ORDINARY_FIXTURE, FEE_SHARING_FIXTURE)
+FEES_IDL = PROJECT_ROOT / "idl" / "pump_fees.json"
 
 LISTENER_SOURCE = PROJECT_ROOT / "src" / "monitoring" / "universal_shreds_listener.py"
 
@@ -150,16 +159,16 @@ def _create_instruction(update: geyser_pb2.SubscribeUpdateDeshred) -> object | N
 
 
 def check_fixtures_are_pre_execution() -> bool:
-    """Both fixtures must be real deshred frames with no execution metadata.
+    """The fixtures must be real deshred frames with no execution metadata.
 
     A fixture carrying logs would make every other check here meaningless: the
     parser would take the CreateEvent route that shreds mode does not have.
 
     Returns:
-        True if both fixtures are pre-execution frames
+        True if every fixture is a pre-execution frame
     """
     ok = True
-    for path in (HOLDER_REWARD_FIXTURE, ORDINARY_FIXTURE):
+    for path in ALL_FIXTURES:
         update = _update(_load(path))
         if not update.HasField("deshred_transaction"):
             print(f"     {path.name} is not a deshred update")
@@ -191,10 +200,10 @@ def check_fixtures_use_lookup_tables() -> bool:
     that ignored loaded addresses would pass it by accident.
 
     Returns:
-        True if both fixtures load accounts from a lookup table
+        True if every fixture loads accounts from a lookup table
     """
     ok = True
-    for path in (HOLDER_REWARD_FIXTURE, ORDINARY_FIXTURE):
+    for path in ALL_FIXTURES:
         update = _update(_load(path))
         transaction = update.deshred_transaction.transaction
         loaded = len(transaction.loaded_writable_addresses) + len(
@@ -244,7 +253,7 @@ def check_user_account_index() -> bool:
         True if the parsed user is the wallet at index 5
     """
     ok = True
-    for path in (HOLDER_REWARD_FIXTURE, ORDINARY_FIXTURE):
+    for path in ALL_FIXTURES:
         update = _update(_load(path))
         keys = _account_keys(update)
         instruction = _create_instruction(update)
@@ -418,14 +427,126 @@ def check_truncated_trailing_args_are_not_holder_reward() -> bool:
     return True
 
 
+def check_fee_sharing_creator_from_instruction() -> bool:
+    """A coin set up for fee sharing in its creating transaction takes that creator.
+
+    Returns:
+        True if creator and creator_vault are the sharing-config PDA's, which is
+        what the curve held once the transaction landed
+    """
+    fixture = _load(FEE_SHARING_FIXTURE)
+    update = _update(fixture)
+    token_info = _listener()._process_update(update)
+    if token_info is None:
+        print("     fee-sharing fixture produced no TokenInfo")
+        return False
+
+    expected = PumpFunAddresses.find_sharing_config(token_info.mint)
+    on_chain = Pubkey.from_string(fixture["curve_creator_on_chain"])
+    if expected != on_chain:
+        print(
+            f"     the sharing-config PDA {expected} is not the creator the curve "
+            f"held, {on_chain}: the fixture or the derivation moved"
+        )
+        return False
+    if _args_creator(_create_instruction(update)) == expected:
+        print("     args.creator is already the PDA; the fixture exercises nothing")
+        return False
+    if token_info.creator != expected:
+        print(f"     creator is {token_info.creator}, expected {expected}")
+        return False
+    expected_vault, _ = Pubkey.find_program_address(
+        [b"creator-vault", bytes(expected)], PumpFunAddresses.PROGRAM
+    )
+    if token_info.creator_vault != expected_vault:
+        print(
+            f"     creator_vault is {token_info.creator_vault}, expected "
+            f"{expected_vault}"
+        )
+        return False
+    return True
+
+
+def check_fee_sharing_for_another_mint_ignored() -> bool:
+    """A fee-sharing call naming another mint leaves the creator alone.
+
+    Returns:
+        True if the creator falls back to args.creator once the call's mint
+        account points elsewhere
+    """
+    update = _update(_load(FEE_SHARING_FIXTURE))
+    message = update.deshred_transaction.transaction.transaction.message
+    keys = _account_keys(update)
+    fees = bytes(PumpFunAddresses.FEE_PROGRAM)
+    create = _create_instruction(update)
+    other = next(
+        index
+        for index, key in enumerate(keys)
+        if bytes(key) != bytes(keys[create.accounts[0]])
+        and index != create.program_id_index
+    )
+    moved = 0
+    for instruction in message.instructions:
+        if bytes(keys[instruction.program_id_index]) == fees:
+            accounts = bytearray(instruction.accounts)
+            accounts[4] = other
+            instruction.accounts = bytes(accounts)
+            moved += 1
+    if not moved:
+        print("     the fixture carries no pump-fees instruction")
+        return False
+    token_info = _listener()._process_update(update)
+    if token_info is None:
+        print("     the edited fixture produced no TokenInfo")
+        return False
+    if token_info.creator != _args_creator(create):
+        print(
+            f"     creator is {token_info.creator}, expected args.creator "
+            f"{_args_creator(create)}"
+        )
+        return False
+    return True
+
+
+def check_fee_sharing_constants_match_idl() -> bool:
+    """The parser's discriminator and mint index are pump-fees IDL's.
+
+    Returns:
+        True if `create_fee_sharing_config` has that discriminator and names
+        its mint at that index
+    """
+    from platforms.pumpfun import event_parser
+
+    idl = json.loads(FEES_IDL.read_text())
+    instruction = next(
+        (i for i in idl["instructions"] if i["name"] == "create_fee_sharing_config"),
+        None,
+    )
+    if instruction is None:
+        print("     pump-fees IDL has no create_fee_sharing_config")
+        return False
+    ok = True
+    if bytes(instruction["discriminator"]) != (
+        event_parser._CREATE_FEE_SHARING_CONFIG_DISCRIMINATOR
+    ):
+        print("     the discriminator differs from the IDL's")
+        ok = False
+    names = [account["name"] for account in instruction["accounts"]]
+    index = event_parser._FEE_SHARING_MINT_ACCOUNT_INDEX
+    if index >= len(names) or names[index] != "mint":
+        print(f"     account {index} is not the mint in the IDL: {names}")
+        ok = False
+    return ok
+
+
 def check_tokens_marked_trusted() -> bool:
     """The listener must mark its tokens so extreme_fast_mode skips the curve read.
 
     Returns:
-        True if both fixtures produce state_from_event tokens with a quote mint
+        True if every fixture produces a state_from_event token with a quote mint
     """
     ok = True
-    for path in (HOLDER_REWARD_FIXTURE, ORDINARY_FIXTURE):
+    for path in ALL_FIXTURES:
         token_info = _listener()._process_update(_update(_load(path)))
         if token_info is None:
             print(f"     {path.name} produced no TokenInfo")
@@ -476,6 +597,18 @@ CHECKS = (
     (
         "truncated trailing args are not holder-reward",
         check_truncated_trailing_args_are_not_holder_reward,
+    ),
+    (
+        "fee-sharing creator taken from the same transaction",
+        check_fee_sharing_creator_from_instruction,
+    ),
+    (
+        "fee-sharing call for another mint ignored",
+        check_fee_sharing_for_another_mint_ignored,
+    ),
+    (
+        "fee-sharing constants match the pump-fees IDL",
+        check_fee_sharing_constants_match_idl,
     ),
     ("tokens marked state_from_event", check_tokens_marked_trusted),
     ("listener never reads meta", check_listener_never_reads_meta),

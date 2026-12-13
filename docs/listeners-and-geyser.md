@@ -56,7 +56,10 @@ other three to show which coins it never reports.
   CreateEvent. The listener decodes the create instruction — the fallback route
   everywhere else, the only route here. It sets `state_from_event` itself so
   `extreme_fast_mode` submits with zero RPC: the curve account does not exist
-  yet, so a refresh can only time out and skip the coin.
+  yet, so a refresh can only time out and skip the coin. The creator comes from
+  the transaction's own instructions: a holder-reward coin's from its PDA, and a
+  coin whose transaction also runs pump-fees `create_fee_sharing_config` from
+  its sharing-config PDA, where that call moves `BondingCurve.creator`.
 - Outcomes are unknown at detection: a create that goes on to revert is delivered
   exactly like one that lands.
 - The same create can come again in another transaction. Every listener logs a

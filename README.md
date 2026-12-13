@@ -115,12 +115,13 @@ Main fields in `trades/trades.log`:
 - `price` — for a buy, the fill price that take profit and stop loss count from; for a sell, the price per token received.
 - `quote_amount` — what the wallet received, negative when it spent, protocol fees included.
 - `network_fee_sol`, `rent_deposit_sol`, `rent_refund_sol` — the transaction fee, and rent paid into or returned from token accounts.
+- `block0_fee` — the part of `quote_amount` that was pump.fun's block 0 tax; 0 unless the trade landed in the coin's creation slot.
 - `pnl` — on a sell, that sale's realized profit or loss in the quote asset.
 - `from_chain: false` — the transaction couldn't be read in time, so the figures are estimates.
 
 Profit and loss come from each trade's transaction. Every sale logs its PnL, and the sale that empties a position logs `Final PnL`, which for a SOL quote includes network fees. Rent for the wallet's own token accounts doesn't count as a loss, since cleanup returns it. Rent for an account the wallet can't close, such as pump.fun's creator fee vault, does.
 
-When a bot stops, it prints a session summary — trades, exit reasons, realized PnL per quote asset, fees, rent, and positions left for the next start — and appends it to `trades/sessions.log`.
+When a bot stops, it prints a session summary — trades, exit reasons, realized PnL per quote asset, fees, rent, and positions left for the next start — and appends it to `trades/sessions.log`. Its network fees cover every transaction the bot sent that session and saw land, including reverted ones and account burns and closes, which trade nothing; it says how much of the total those were.
 
 ## Configuration reference
 
@@ -150,6 +151,7 @@ Usually the bot then makes no RPC call between detecting a coin and sending the 
 
 - `curve_refresh_budget` (seconds, default 2.0) — how long that read may take before the bot skips the coin. Raise it to buy more coins on a slow endpoint; lower it to skip faster.
 - `trust_create_event` (default `true`) — set `false` to always read the curve first.
+- `block0` (default `pay`) — a pump.fun buy that lands in the coin's creation slot pays pump.fun's block 0 tax on top of the usual fees. `pay` sends at once and pays it: the bot reads the tax rate at startup and every minute after (every 2 seconds until a read succeeds; new pump.fun coins aren't bought until then), and raises the buy's cost cap by it so the tax never makes a buy fail; the log and `trades.log` say what a buy paid. `skip` holds the buy until the node reports a slot past the creation slot, reading the node's slot every 50 ms while it waits (at most 2 seconds), giving up the creation slot to avoid the tax. A buy sent when the wait gives up, or for a coin whose creation slot the listener didn't report, can still land in the creation slot and pay. Extreme fast mode is what usually reaches the creation slot; the regular path first waits `wait_after_creation` seconds, and set to 0 it can reach it too.
 
 A coin that has already graduated trades in its pool: PumpSwap for pump.fun, Raydium CPMM for LaunchLab. This mode skips such coins, because a pool buy is sized from the pool. With the mode off, the bot buys them there for exactly the configured amount.
 

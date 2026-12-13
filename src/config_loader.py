@@ -108,6 +108,7 @@ VALID_VALUES = {
     "filters.age_from": ["detection", "chain"],
     "cleanup.mode": ["disabled", "on_fail", "after_sell", "post_session"],
     "trade.exit_strategy": ["time_based", "tp_sl", "manual"],
+    "trade.block0": ["pay", "skip"],
     "trade.entry": list(ENTRIES),
     "platform": ["pump_fun", "launchlab", "lets_bonk", "stonk_fun"],
 }

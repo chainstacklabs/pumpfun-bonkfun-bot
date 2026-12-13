@@ -57,6 +57,18 @@ class Session:
     rent_closed_sol: float = 0.0
     closes: int = 0
     given_up: list[GivenUp] = field(default_factory=list)
+    #: Fees of the landed transactions no trade row carries: reverts, burns
+    #: and account closes. `network_fees_sol` holds the trade rows' only.
+    untraded_fees_sol: float = 0.0
+    untraded_transactions: int = 0
+    #: Of those, the ones whose fee could not be read, left out of the sum.
+    untraded_fees_unread: int = 0
+    _fee_signatures: set[str] = field(default_factory=set, repr=False)
+    _unread: set[str] = field(default_factory=set, repr=False)
+    #: Transactions signed this session; only their fees are this session's.
+    _signed: set[str] = field(default_factory=set, repr=False)
+    #: Fees of those read when they were confirmed, until counted.
+    _landed: dict[str, int] = field(default_factory=dict, repr=False)
 
     def add_trade(  # noqa: PLR0913
         self,
@@ -105,6 +117,47 @@ class Session:
             if given_up.mint == mint:
                 given_up.rent_lamports = lamports
 
+    def note_signed(self, signature: str) -> None:
+        """Remember a transaction this session signed."""
+        self._signed.add(signature)
+
+    def wants_fee(self, signature: str) -> bool:
+        """Whether `add_fee` would count this transaction: signed here, not yet counted."""
+        return signature in self._signed and signature not in self._fee_signatures
+
+    def keep_landed_fee(self, signature: str, lamports: int | None) -> None:
+        """Hold the fee a confirmation read, for a later `landed_fee`."""
+        if lamports is not None and self.wants_fee(signature):
+            self._landed[signature] = lamports
+
+    def landed_fee(self, signature: str) -> int | None:
+        """The fee `keep_landed_fee` held, handed over once; None when none was."""
+        return self._landed.pop(signature, None)
+
+    def add_fee(self, signature: str, lamports: int | None) -> None:
+        """Count the fee of a landed transaction that traded nothing, once.
+
+        Only a transaction this session signed counts: one from an earlier run,
+        resolved now, was paid then. `lamports` None when it could not be read.
+        """
+        if not self.wants_fee(signature):
+            return
+        self._fee_signatures.add(signature)
+        self.untraded_transactions += 1
+        if lamports is None:
+            self.untraded_fees_unread += 1
+            self._unread.add(signature)
+        else:
+            self.untraded_fees_sol += lamports / quote_units_per_token(WSOL_MINT)
+
+    def settle_fee(self, signature: str, lamports: int | None) -> None:
+        """Fill in a fee `add_fee` counted as unread; nothing for any other."""
+        if lamports is None or signature not in self._unread:
+            return
+        self._unread.discard(signature)
+        self.untraded_fees_unread -= 1
+        self.untraded_fees_sol += lamports / quote_units_per_token(WSOL_MINT)
+
     def add_close(self, lamports: int | None) -> None:
         """Count a token account closed; `lamports` it held, None when unknown."""
         self.closes += 1
@@ -127,7 +180,10 @@ class Session:
             "pnl": self.pnl,
             "unpriced_sales": self.unpriced,
             "estimated_sales": self.estimated,
-            "network_fees_sol": self.network_fees_sol,
+            "network_fees_sol": self.network_fees_sol + self.untraded_fees_sol,
+            "untraded_transactions": self.untraded_transactions,
+            "untraded_fees_sol": self.untraded_fees_sol,
+            "untraded_fees_unread": self.untraded_fees_unread,
             "rent_deposited_sol": self.rent_deposited_sol,
             "rent_refunded_sol": self.rent_refunded_sol + self.rent_closed_sol,
             "accounts_closed": self.closes,
@@ -162,11 +218,24 @@ class Session:
             lines.append(
                 f"Session PnL: {totals or 'none priced'}"
                 + (f" ({'; '.join(notes)})" if notes else "")
-                + "; SOL-quoted PnL already counts its network fees"
+                + "; SOL-quoted PnL already counts its trades' network fees"
+            )
+        untraded = ""
+        if self.untraded_transactions:
+            unread = (
+                f", {self.untraded_fees_unread} unread and left out"
+                if self.untraded_fees_unread
+                else ""
+            )
+            untraded = (
+                f" ({self.untraded_fees_sol:.6f} of it on "
+                f"{self.untraded_transactions} transaction(s) that traded nothing: "
+                f"reverts, burns, account closes{unread})"
             )
         lines.append(
-            f"Session costs: network fees {self.network_fees_sol:.6f} SOL; rent "
-            f"{self.rent_deposited_sol:.6f} SOL into token accounts, "
+            f"Session costs: network fees "
+            f"{self.network_fees_sol + self.untraded_fees_sol:.6f} SOL{untraded}; "
+            f"rent {self.rent_deposited_sol:.6f} SOL into token accounts, "
             f"{self.rent_refunded_sol + self.rent_closed_sol:.6f} SOL back "
             f"({self.closes} account(s) closed)"
         )

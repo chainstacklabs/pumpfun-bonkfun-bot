@@ -406,6 +406,7 @@ class AccountCleanupManager:
             )
             if outcome is ConfirmationStatus.SUCCESS:
                 self._report_done(account, closes=closes, burned=burn_at_most)
+                self._record_fee(signature)
                 return result
             if outcome is None and signature is None:
                 # The node refused it: nothing was sent, so it is sent again.
@@ -437,6 +438,13 @@ class AccountCleanupManager:
             f"tools/cleanup_accounts.py {mint}"
         )
         return BurnResult(None, closes, signature and str(signature), last_valid)
+
+    def _record_fee(self, signature: Signature) -> None:
+        """Count a landed burn or close's fee in the session; no trade row has it."""
+        try:
+            self.client.record_untraded_fee(str(signature))
+        except Exception as e:  # noqa: BLE001 - bookkeeping; the close stands
+            logger.debug(f"Could not count the fee of {signature}: {e!r}")
 
     def _report_done(
         self, account: Pubkey, *, closes: bool, burned: int | None
