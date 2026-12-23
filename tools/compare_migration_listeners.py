@@ -307,6 +307,9 @@ async def is_new_pool(
 ) -> bool:
     """Whether a pool was created since `started`, from its creator's history.
 
+    Block times are whole seconds, so one created earlier in the second the run
+    started counts too.
+
     A creator the RPC node has no landed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
 
