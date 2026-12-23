@@ -202,7 +202,9 @@ async def listen_for_migrations():
                             logs = log_data.get("logs", [])
 
                             signature = log_data["signature"]
-                            if not first_time(seen, signature):
+                            if log_data.get("err") is not None or not first_time(
+                                seen, signature
+                            ):
                                 continue
                             print(f"\n[INFO] Transaction signature: {signature}")
 

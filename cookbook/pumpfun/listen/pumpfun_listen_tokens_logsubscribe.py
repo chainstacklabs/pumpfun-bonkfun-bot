@@ -279,8 +279,12 @@ async def listen_for_new_tokens():
                             is_create = CREATE_LOG in logs
                             is_create_v2 = CREATE_V2_LOG in logs
 
-                            if (is_create or is_create_v2) and first_time(
-                                seen, log_data["signature"]
+                            # A reverted transaction still sends its logs, for
+                            # a coin that does not exist.
+                            if (
+                                (is_create or is_create_v2)
+                                and log_data.get("err") is None
+                                and first_time(seen, log_data["signature"])
                             ):
                                 for log in logs:
                                     if "Program data:" in log:

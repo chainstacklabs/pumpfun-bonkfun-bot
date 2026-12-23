@@ -52,6 +52,10 @@ CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
 AGE_CHECK_SIGNATURES = 100
 NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
+AGE_CHECK_ATTEMPTS = 3
+AGE_CHECK_RETRY_SECONDS = 1
+# How long the end of a test waits for the checks still running.
+AGE_CHECK_DRAIN_SECONDS = 20
 
 
 class DetectionTracker:
@@ -290,8 +294,10 @@ class DetectionTracker:
 # ============ MARKET DETECTION METHODS ============
 
 
-async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
-    """Whether a pool was created moments ago, from its transaction history.
+async def is_new_pool(
+    session: aiohttp.ClientSession, pubkey: str, seen: float
+) -> bool:
+    """Whether a pool was created moments before `seen`, from its history.
 
     A pool the RPC node has no confirmed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
@@ -313,7 +319,7 @@ async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
     if len(history) >= AGE_CHECK_SIGNATURES:
         return False
     oldest = history[-1].get("blockTime") if history else None
-    return oldest is None or time.time() - oldest <= NEW_POOL_MAX_AGE_SECONDS
+    return oldest is None or seen - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
 def parse_market_account_data(data):
@@ -563,16 +569,35 @@ class PoolAges:
         self._session = session
         self._limit = asyncio.Semaphore(MAX_CONCURRENT_AGE_CHECKS)
         self._lookups: dict[str, asyncio.Task] = {}
+        # Detections waiting for an answer. asyncio keeps only weak references to
+        # tasks, and the end of the test waits for these.
+        self.pending: set[asyncio.Task] = set()
 
-    async def is_new(self, pubkey: str) -> bool:
-        """The answer for one pool, from the first lookup made for it."""
-        if pubkey not in self._lookups:
-            self._lookups[pubkey] = asyncio.create_task(self._look_up(pubkey))
-        return await self._lookups[pubkey]
+    async def is_new(self, pubkey: str, seen: float) -> bool:
+        """The answer for one pool, shared by every provider that asks.
 
-    async def _look_up(self, pubkey: str) -> bool:
+        Raises:
+            Exception: If every attempt failed; the next call tries again
+        """
+        lookup = self._lookups.get(pubkey)
+        if lookup is None:
+            lookup = asyncio.create_task(self._look_up(pubkey, seen))
+            self._lookups[pubkey] = lookup
+        try:
+            return await lookup
+        except Exception:
+            if self._lookups.get(pubkey) is lookup:
+                del self._lookups[pubkey]
+            raise
+
+    async def _look_up(self, pubkey: str, seen: float) -> bool:
         async with self._limit:
-            return await is_new_pool(self._session, pubkey)
+            for _ in range(AGE_CHECK_ATTEMPTS - 1):
+                try:
+                    return await is_new_pool(self._session, pubkey, seen)
+                except Exception:
+                    await asyncio.sleep(AGE_CHECK_RETRY_SECONDS)
+            return await is_new_pool(self._session, pubkey, seen)
 
 
 async def record_market_if_new(  # noqa: PLR0913, PLR0917 - one detection's facts
@@ -585,7 +610,7 @@ async def record_market_if_new(  # noqa: PLR0913, PLR0917 - one detection's fact
 ) -> None:
     """Record a detection at the time it was `seen`, unless the pool is an old one."""
     try:
-        if await ages.is_new(pubkey):
+        if await ages.is_new(pubkey, seen):
             tracker.add_market(base_mint, provider_name, seen)
     except Exception as e:
         print(f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}")
@@ -602,8 +627,6 @@ async def listen_for_markets(
         tracker: DetectionTracker instance to record events
         ages: PoolAges shared by every provider, which tells new pools from old
     """
-    # asyncio keeps only weak references to tasks; hold them until they finish.
-    checks = set()
     # Kept across reconnects, or a pool would be recorded again at a later time.
     provider_known = set()
     while True:
@@ -696,8 +719,8 @@ async def listen_for_markets(
                                         seen,
                                     )
                                 )
-                                checks.add(check)
-                                check.add_done_callback(checks.discard)
+                                ages.pending.add(check)
+                                check.add_done_callback(ages.pending.discard)
 
                         except Exception as e:
                             print(f"[ERROR] Failed to decode account: {e}")
@@ -766,6 +789,15 @@ async def run_comparison_test(
         task.cancel()
 
     await asyncio.gather(*tasks, return_exceptions=True)
+    if ages.pending:
+        _, unfinished = await asyncio.wait(
+            set(ages.pending), timeout=AGE_CHECK_DRAIN_SECONDS
+        )
+        if unfinished:
+            print(f"[WARN] {len(unfinished)} pool(s) left out: age check unfinished")
+            for check in unfinished:
+                check.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
     await session.close()
     tracker.print_summary()
 

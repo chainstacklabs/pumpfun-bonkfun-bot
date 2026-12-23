@@ -44,8 +44,10 @@ QUOTE_MINT_SOL = base58.b58encode(
 ).decode()
 
 
-async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
-    """Whether a pool was created moments ago, from its transaction history.
+async def is_new_pool(
+    session: aiohttp.ClientSession, pubkey: str, seen: float
+) -> bool:
+    """Whether a pool was created moments before `seen`, from its history.
 
     A pool the RPC node has no confirmed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
@@ -67,7 +69,7 @@ async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
     if len(history) >= AGE_CHECK_SIGNATURES:
         return False
     oldest = history[-1].get("blockTime") if history else None
-    return oldest is None or time.time() - oldest <= NEW_POOL_MAX_AGE_SECONDS
+    return oldest is None or seen - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
 def parse_market_account_data(data):
@@ -131,12 +133,13 @@ async def report_if_new(
     known_pubkeys: set[str],
     pubkey: str,
     slot: int,
+    seen: float,
     parsed: dict,
 ) -> None:
     """Print a pool seen for the first time, unless it is an old one trading."""
     try:
         async with checks:
-            is_new = await is_new_pool(session, pubkey)
+            is_new = await is_new_pool(session, pubkey, seen)
     except Exception as e:
         # Forget it, so its next notification is checked again.
         known_pubkeys.discard(pubkey)
@@ -227,7 +230,13 @@ async def _listen(session: aiohttp.ClientSession) -> None:
 
                             task = asyncio.create_task(
                                 report_if_new(
-                                    session, checks, known_pubkeys, pubkey, slot, parsed
+                                    session,
+                                    checks,
+                                    known_pubkeys,
+                                    pubkey,
+                                    slot,
+                                    time.time(),
+                                    parsed,
                                 )
                             )
                             tasks.add(task)

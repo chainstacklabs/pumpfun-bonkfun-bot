@@ -13,17 +13,23 @@ Offline machine checks, no network and no funds moved:
      coin and for a USDC-paired one, from a client that refuses
      `getProgramAccounts`, and report a coin with no pool.
   B. The listeners subscribe with no `dataSize` filter.
-  C. A pool with no history yet, or a short one that just began, is new; one
-     with a full page of history, or an old one, is not; an RPC error is raised
-     rather than read as either.
-  D. The logs listeners take a signature once, and never the all-zero one.
+  C. A pool with no history yet, or a short one that began just before it was
+     seen, is new, however late the check runs; one with a full page of history,
+     or an old one, is not; an RPC error is raised rather than read as either.
+  D. The logs listeners report a transaction once, never one that reverted, and
+     never the all-zero signature; a revert does not hide a later success.
+  E. The comparison tool retries a failed age check, shares one answer between
+     providers, and asks again after every attempt failed.
 
 Usage:
     uv run tests/regression/verify_cookbook_pool_lookup.py
 """
 
 import asyncio
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import sys
 import time
@@ -36,6 +42,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "cookbook" / "solana"))
 
 from collections import OrderedDict  # noqa: E402
 
+from _fakes import _logs_from_fixture  # noqa: E402
 from solana.rpc.core import RPCException  # noqa: E402
 from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
@@ -171,26 +178,89 @@ async def check_c_new_pools_by_history() -> bool:
         module = _load(path)
         full = module.AGE_CHECK_SIGNATURES
         cases = (
-            ([], True),
-            ([{"blockTime": now}, {"blockTime": now - 5}], True),
-            ([{"blockTime": now}, {"blockTime": now - 86_400}], False),
-            ([{"blockTime": now}] * full, False),
+            ([], now, True),
+            ([{"blockTime": now}, {"blockTime": now - 5}], now, True),
+            ([{"blockTime": now - 600}], now - 599, True),
+            ([{"blockTime": now}, {"blockTime": now - 86_400}], now, False),
+            ([{"blockTime": now}] * full, now, False),
         )
-        for history, expected in cases:
+        for history, seen, expected in cases:
             session = _Session({"result": history})
-            ok &= await module.is_new_pool(session, "pool") is expected
+            ok &= await module.is_new_pool(session, "pool", seen) is expected
         try:
-            await module.is_new_pool(_Session({"error": {"code": 429}}), "pool")
+            await module.is_new_pool(_Session({"error": {"code": 429}}), "pool", now)
             ok = False
         except RuntimeError:
             pass
     return ok
 
 
+class _Socket:
+    """A websocket that serves scripted frames, then cancels its reader."""
+
+    def __init__(self, frames: list[dict]) -> None:
+        self.frames = iter([{"result": 1}, *frames])
+
+    async def __aenter__(self) -> "_Socket":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def send(self, _message: str) -> None:
+        return None
+
+    async def recv(self) -> str:
+        for frame in self.frames:
+            return json.dumps(frame)
+        raise asyncio.CancelledError
+
+
+def _reports(module: ModuleType, listen: str, logs: list[str]) -> list[str]:
+    """The signatures a listener reports out of a scripted stream."""
+    good, late = str(Signature.new_unique()), str(Signature.new_unique())
+    revert = {"InstructionError": [0, {"Custom": 1}]}
+    stream = (
+        (late, revert),
+        (good, None),
+        (good, None),
+        (str(Signature.default()), None),
+        (late, None),
+    )
+    frames = [
+        {
+            "method": "logsNotification",
+            "params": {
+                "result": {"value": {"signature": sig, "err": err, "logs": logs}}
+            },
+        }
+        for sig, err in stream
+    ]
+    module.websockets = SimpleNamespace(connect=lambda *_a, **_k: _Socket(frames))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.suppress(asyncio.CancelledError):
+        asyncio.run(getattr(module, listen)())
+    names = {good: "good", late: "late"}
+    return [
+        names.get(line.split()[-1], "unsigned")
+        for line in out.getvalue().splitlines()
+        if line.startswith(("Signature: ", "[INFO] Transaction signature: "))
+    ]
+
+
 def check_d_transactions_once() -> bool:
     ok = True
-    for path in LOGS_LISTENERS:
+    create_logs = next(
+        logs
+        for path in sorted((COOKBOOK / "pumpfun" / "decode").glob("raw_create*.json"))
+        if (logs := _logs_from_fixture(path))
+        and any("Instruction: Create" in line for line in logs)
+    )
+    for path, listen in zip(
+        LOGS_LISTENERS, ("listen_for_migrations", "listen_for_new_tokens"), strict=True
+    ):
         module = _load(path)
+        ok &= _reports(module, listen, create_logs) == ["good", "late"]
         module.SEEN_SIGNATURES_LIMIT = 2
         seen: OrderedDict[str, None] = OrderedDict()
         ok &= [module.first_time(seen, s) for s in "aab"] == [True, False, True]
@@ -198,6 +268,36 @@ def check_d_transactions_once() -> bool:
         module.first_time(seen, "c")
         ok &= list(seen) == ["b", "c"]
     return ok
+
+
+async def check_e_failed_age_checks_are_retried() -> bool:
+    module = _load(POOL_LISTENERS[1])
+    module.AGE_CHECK_RETRY_SECONDS = 0
+    outcomes: list[bool | None] = []
+    calls = 0
+
+    async def scripted(*_args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        outcome = outcomes.pop(0)
+        if outcome is None:
+            raise RuntimeError
+        return outcome
+
+    module.is_new_pool = scripted
+    ages = module.PoolAges(None)
+    outcomes[:] = [None, True]
+    answers = await asyncio.gather(ages.is_new("a", 0), ages.is_new("a", 0))
+    ok = answers == [True, True] and calls == 2  # noqa: PLR2004 - one retry
+    outcomes[:] = [None] * module.AGE_CHECK_ATTEMPTS
+    try:
+        await ages.is_new("b", 0)
+        ok = False
+    except RuntimeError:
+        pass
+    outcomes[:] = [True]
+    return ok and await ages.is_new("b", 0)
 
 
 def main() -> None:
@@ -209,7 +309,10 @@ def main() -> None:
         "C: new pools told by their history": asyncio.run(
             check_c_new_pools_by_history()
         ),
-        "D: each transaction once, the all-zero signature never": check_d_transactions_once(),
+        "D: each transaction once, no reverted or unsigned one": check_d_transactions_once(),
+        "E: failed age checks are retried": asyncio.run(
+            check_e_failed_age_checks_are_retried()
+        ),
     }
     for name, passed in results.items():
         print(f"{'PASS' if passed else 'FAIL'} {name}")
