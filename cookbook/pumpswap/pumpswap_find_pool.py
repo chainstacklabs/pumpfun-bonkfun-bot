@@ -1,5 +1,5 @@
 """This module provides functionality to:
-1. Find market addresses by base mint
+1. Find a coin's PumpSwap pool, and others opened against its mint
 2. Fetch and parse market data (including pool addresses) from Pump AMM program accounts
 
 Usage:
@@ -14,7 +14,7 @@ import struct
 import base58
 from dotenv import load_dotenv
 from solana.rpc.async_api import AsyncClient
-from solana.rpc.core import MemcmpOpts
+from solana.rpc.core import MemcmpOpts, RPCException
 from solders.pubkey import Pubkey
 
 load_dotenv()
@@ -22,70 +22,72 @@ load_dotenv()
 RPC_ENDPOINT = os.environ.get("SOLANA_NODE_RPC_ENDPOINT")
 PUMP_AMM_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
 
-# coin_creator sits after discriminator(8) + pool_bump(1) + index(2) + six
-# pubkeys(192) + lp_supply(8). It is set only on a pool the coin graduated into
-# and left at the default on every other pool, so it is what tells the canonical
-# pool from a copy anyone can open against the same mint.
-POOL_COIN_CREATOR_OFFSET = 211
-DEFAULT_COIN_CREATOR = Pubkey.default()
+PUMP_PROGRAM_ID = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
+SOL = Pubkey.from_string("So11111111111111111111111111111111111111112")
+
+# Pool.base_mint, discriminator included.
+BASE_MINT_OFFSET = 43
+# BondingCurve.quote_mint, discriminator included. SOL-paired coins leave it all
+# zeros, and curves from before other quotes existed are too short to hold it.
+CURVE_QUOTE_MINT_OFFSET = 83
 
 
-def read_pool_coin_creator(data: bytes) -> Pubkey:
-    """Read a pool account's coin_creator.
+async def get_canonical_pool(base_mint: Pubkey) -> Pubkey | None:
+    """Derive the pool a pump.fun coin graduated into, or None if it has none.
 
-    Args:
-        data: Raw pool account data, discriminator included
-
-    Returns:
-        The pubkey, or the default one if the account is too short to hold it
+    Migration creates it at index 0 under a PDA of the coin, so the mint and the
+    curve's quote mint give its address without searching the program.
     """
-    end = POOL_COIN_CREATOR_OFFSET + 32
-    if len(data) < end:
-        return DEFAULT_COIN_CREATOR
-    return Pubkey.from_bytes(data[POOL_COIN_CREATOR_OFFSET:end])
+    curve = Pubkey.find_program_address(
+        [b"bonding-curve", bytes(base_mint)], PUMP_PROGRAM_ID
+    )[0]
+    pool_authority = Pubkey.find_program_address(
+        [b"pool-authority", bytes(base_mint)], PUMP_PROGRAM_ID
+    )[0]
+    async with AsyncClient(RPC_ENDPOINT, timeout=120) as client:
+        quote_mint = SOL
+        curve_info = (await client.get_account_info(curve)).value
+        if curve_info is not None:
+            end = CURVE_QUOTE_MINT_OFFSET + 32
+            raw = bytes(curve_info.data)[CURVE_QUOTE_MINT_OFFSET:end]
+            if len(raw) == 32 and any(raw):  # noqa: PLR2004 - a pubkey's length
+                quote_mint = Pubkey.from_bytes(raw)
+        pool = Pubkey.find_program_address(
+            [
+                b"pool",
+                struct.pack("<H", 0),
+                bytes(pool_authority),
+                bytes(base_mint),
+                bytes(quote_mint),
+            ],
+            PUMP_AMM_PROGRAM_ID,
+        )[0]
+        exists = (await client.get_account_info(pool)).value is not None
+    return pool if exists else None
 
 
-async def get_pools_by_base_mint(
-    base_mint_address: Pubkey, amm_program_id: Pubkey
-) -> tuple[list[Pubkey], list[Pubkey]]:
-    """Find every pool holding this base mint, split by whether it is canonical.
+async def get_other_pools(
+    base_mint: Pubkey, canonical: Pubkey | None
+) -> list[Pubkey] | None:
+    """Find the pools anyone else opened against this mint.
 
-    Anyone can open a pool against any mint, and getProgramAccounts returns them
-    in no defined order, so the first match is an arbitrary pool rather than the
-    coin's own.
-
-    Args:
-        base_mint_address: The coin's mint
-        amm_program_id: PUMP AMM program address
+    Only a program scan finds them, and many RPC nodes refuse one on a program
+    as large as PumpSwap.
 
     Returns:
-        Canonical pools and the rest, each in the order the RPC returned them
+        The pools, or None if the RPC node refused the scan
     """
     async with AsyncClient(RPC_ENDPOINT, timeout=120) as client:
-        # Define the offset for base_mint field
-        offset = 43
-
-        # Create the filter to match the base_mint. MemcmpOpts takes the bytes
-        # base58-encoded, which is what a Pubkey's str already is.
-        filters = [MemcmpOpts(offset=offset, bytes=str(base_mint_address))]
-
-        # Retrieve the accounts that match the filter
-        response = await client.get_program_accounts(
-            amm_program_id,  # AMM program ID
-            encoding="base64",
-            filters=filters,
-        )
-
-    canonical, others = [], []
-    for account in response.value:
-        target = (
-            canonical
-            if read_pool_coin_creator(bytes(account.account.data))
-            != DEFAULT_COIN_CREATOR
-            else others
-        )
-        target.append(account.pubkey)
-    return canonical, others
+        try:
+            response = await client.get_program_accounts(
+                PUMP_AMM_PROGRAM_ID,
+                encoding="base64",
+                # MemcmpOpts takes the bytes base58-encoded, as a Pubkey's str is.
+                filters=[MemcmpOpts(offset=BASE_MINT_OFFSET, bytes=str(base_mint))],
+            )
+        except RPCException:
+            return None
+    return [a.pubkey for a in response.value if a.pubkey != canonical]
 
 
 # Same offset in SPL Token and Token-2022: extensions are appended after it.
@@ -175,47 +177,40 @@ async def get_market_data(market_address: Pubkey):
         return parsed_data
 
 
-async def show_pool(token_mint: Pubkey) -> None:
-    """Find and print one coin's PumpSwap pool.
-
-    Args:
-        token_mint: The coin whose pool to look up
-    """
-    canonical, others = await get_pools_by_base_mint(token_mint, PUMP_AMM_PROGRAM_ID)
-    if not canonical and not others:
-        print(
-            f"No PumpSwap pool for {token_mint}.\n"
-            "It has not graduated off its bonding curve yet — trade it with\n"
-            "cookbook/pumpfun/trade/pumpfun_buy_token.py instead."
-        )
-        return
-    if not canonical:
-        print(
-            f"No canonical pool for {token_mint}. The {len(others)} pool(s) below "
-            "carry its base mint but none was created by graduation:"
-        )
-        for pool in others:
-            print(f"  {pool}")
-        return
-
-    market_address = canonical[0]
-    print(market_address)
-
-    market_data = await get_market_data(market_address)
-    for key, value in market_data.items():
-        print(f"  {key}: {value}")
-
-    if len(canonical) > 1:
-        print(f"\nWARNING: {len(canonical)} canonical pools carry this base mint:")
-        for pool in canonical[1:]:
-            print(f"  {pool}")
-    if others:
+def print_other_pools(others: list[Pubkey] | None) -> None:
+    """Print the pools that carry the coin's mint but were not made by graduation."""
+    if others is None:
+        print("\nThe RPC node refused to search for other pools with this mint.")
+    elif others:
         print(
             f"\n{len(others)} further pool(s) carry this base mint and are not "
             "canonical. Trading one means passing --pool to the buy/sell scripts:"
         )
         for pool in others:
             print(f"  {pool}")
+
+
+async def show_pool(token_mint: Pubkey) -> None:
+    """Find and print one coin's PumpSwap pool.
+
+    Args:
+        token_mint: The coin whose pool to look up
+    """
+    market_address = await get_canonical_pool(token_mint)
+    others = await get_other_pools(token_mint, market_address)
+    if market_address is None:
+        print(
+            f"No canonical pool for {token_mint}: it has not graduated off its "
+            "bonding curve.\nTrade it with cookbook/pumpfun/trade/pumpfun_buy_token.py."
+        )
+        print_other_pools(others)
+        return
+
+    print(market_address)
+    market_data = await get_market_data(market_address)
+    for key, value in market_data.items():
+        print(f"  {key}: {value}")
+    print_other_pools(others)
 
     # Quote against effective reserves: the vault balance plus the signed
     # virtual_quote_reserves. It is positive on a boosted pool and negative while

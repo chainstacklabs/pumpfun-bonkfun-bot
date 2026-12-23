@@ -203,12 +203,24 @@ def build_buy_exact_in(
         AccountMeta(LAUNCHLAB_PROGRAM, is_signer=False, is_writable=False),
         AccountMeta(SYSTEM_PROGRAM, is_signer=False, is_writable=False),
         AccountMeta(
-            pda([bytes(pool["platform_config"]), bytes(quote_mint)]),
+            pda(
+                [
+                    b"platform_fee_vault_seed",
+                    bytes(pool["platform_config"]),
+                    bytes(quote_mint),
+                ]
+            ),
             is_signer=False,
             is_writable=True,
         ),
         AccountMeta(
-            pda([bytes(pool["creator"]), bytes(quote_mint)]),
+            pda(
+                [
+                    b"creator_fee_vault_seed",
+                    bytes(pool["creator"]),
+                    bytes(quote_mint),
+                ]
+            ),
             is_signer=False,
             is_writable=True,
         ),

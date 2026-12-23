@@ -7,8 +7,8 @@ padded amount to `buy_exact_in`, which spends all of it; ignored the curve fee
 and the Token-2022 transfer fee; and hardcoded wrapped SOL as the quote.
 
 Fixture: `raw_stonkfun_trades_from_gettransaction.json`, real StonkFun trades —
-a SOL-quoted standard sell, xStock-quoted reward trades (a buy of a 1%
-transfer-fee coin, a sell of a 3% one), a STONK-quoted standard buy — each with the GlobalConfig,
+a SOL-quoted standard sell, xStock-quoted reward trades (a buy and a sell of 1%
+transfer-fee coins), an xStock-quoted standard buy — each with the GlobalConfig,
 PlatformConfig and base mint accounts it traded against. The program's own
 TradeEvent in each transaction records the reserves before the trade.
 

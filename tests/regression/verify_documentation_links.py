@@ -12,7 +12,8 @@ Offline by default, so this can run in the normal set:
      come back by copy-paste.
 
 With `--live` it fetches every one and fails on anything >= 400. That needs
-network and takes about a minute, so it is opt-in.
+network, so it is opt-in. A page still rate-limited on a second try is listed as
+not checked rather than dead.
 
 Usage:
     uv run tests/regression/verify_documentation_links.py
@@ -21,8 +22,10 @@ Usage:
 
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -36,14 +39,17 @@ URL = re.compile(r"https?://[^\s'\"()<>\]`,]+")
 
 # Hosts that are not meant to resolve, matched on the host and any subdomain of
 # it. The offline verifiers point a stub client at unroutable addresses on
-# purpose, and example.com is the domain RFC 2606 reserves for exactly the
-# placeholder metadata URI a test coin is created with.
+# purpose, and the example and invalid names are the ones RFC 2606 reserves for
+# placeholders.
 STUB_HOSTS = {
     "127.0.0.1",
     "dummy",
-    "offline.invalid",
-    "stub.invalid",
+    "invalid",
+    "example",
     "example.com",
+    "example.net",
+    "example.org",
+    "example-rpc.com",
 }
 
 # Endpoints that used to be cited here and no longer exist. Keeping them listed
@@ -56,7 +62,11 @@ DEAD = {
 }
 
 HTTP_ERROR = 400
+# The site is there and limiting us, which says nothing about the page.
+HTTP_TOO_MANY_REQUESTS = 429
+RETRY_SECONDS = 5
 TIMEOUT_SECONDS = 25
+FETCH_WORKERS = 8
 
 
 def collect_urls() -> dict[str, list[str]]:
@@ -102,6 +112,8 @@ def is_checkable(url: str) -> bool:
     if "{" in url:  # f-string template, e.g. an explorer link
         return False
     host = urlparse(url).hostname or ""
+    if "*" in host:  # a redacted endpoint
+        return False
     return not any(host == stub or host.endswith(f".{stub}") for stub in STUB_HOSTS)
 
 
@@ -129,6 +141,31 @@ def check_no_known_dead(found: dict[str, list[str]]) -> None:
     assert not offenders, "known-dead URLs are back:\n  " + "\n  ".join(offenders)
 
 
+def fetch_status(url: str) -> int | str:
+    """Fetch a URL, once more if rate-limited.
+
+    Returns:
+        The HTTP status, or why the server could not be reached
+    """
+    request = urllib.request.Request(  # noqa: S310
+        url, method="GET", headers={"User-Agent": "Mozilla/5.0 (link-check)"}
+    )
+    status: int | str = HTTP_TOO_MANY_REQUESTS
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        except Exception as exc:  # noqa: BLE001
+            return f"unreachable: {exc}"
+        if status != HTTP_TOO_MANY_REQUESTS:
+            break
+        if attempt == 0:
+            time.sleep(RETRY_SECONDS)
+    return status
+
+
 def check_urls_resolve(found: dict[str, list[str]]) -> None:
     """Fetch every real URL and fail on anything >= 400.
 
@@ -141,19 +178,14 @@ def check_urls_resolve(found: dict[str, list[str]]) -> None:
     offenders = []
     targets = sorted(url for url in found if is_checkable(url))
     print(f"  fetching {len(targets)} URLs...")
-    for url in targets:
-        request = urllib.request.Request(  # noqa: S310
-            url, method="GET", headers={"User-Agent": "Mozilla/5.0 (link-check)"}
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
-                status = response.status
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-        except Exception as exc:  # noqa: BLE001
-            offenders.append(f"{url}  unreachable: {exc}  ({found[url][0]})")
-            continue
-        if status >= HTTP_ERROR:
+    with ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        statuses = list(pool.map(fetch_status, targets))
+    for url, status in zip(targets, statuses, strict=True):
+        if status == HTTP_TOO_MANY_REQUESTS:
+            print(f"  not checked, rate-limited: {url}")
+        elif isinstance(status, str):
+            offenders.append(f"{url}  {status}  ({found[url][0]})")
+        elif status >= HTTP_ERROR:
             offenders.append(f"{url}  HTTP {status}  ({found[url][0]})")
     assert not offenders, "dead links:\n  " + "\n  ".join(offenders)
 

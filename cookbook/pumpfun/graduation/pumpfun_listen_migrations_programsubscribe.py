@@ -1,6 +1,7 @@
 """Monitors Solana for new Pump AMM markets via WebSocket.
-Fetches existing markets to filter out already existing ones, parses market account data (e.g., mints, token accounts, creator),
-and excludes user-created markets. May also detect non-migration-based markets (if they created by a program).
+Every trade in an existing market notifies too, so each unseen one is checked against its transaction history and only
+a market created moments ago is printed. Parses market account data (e.g., mints, token accounts, creator) and excludes
+user-created markets. May also detect non-migration-based markets (if they created by a program).
 
 Usage:
     uv run cookbook/pumpfun/graduation/pumpfun_listen_migrations_programsubscribe.py
@@ -13,6 +14,7 @@ import base64
 import json
 import os
 import struct
+import time
 
 import aiohttp
 import base58
@@ -31,37 +33,41 @@ WEBSOCKET_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 RPC_ENDPOINT = os.environ.get("SOLANA_NODE_RPC_ENDPOINT")
 PUMP_AMM_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
 
-MARKET_ACCOUNT_LENGTH = 8 + 1 + 2 + 32 * 6 + 8 + 32 + 1 + 1  # disc + pool_bump + index + 6 pubkeys + lp_supply + coin_creator + is_mayhem_mode + is_cashback_coin = 245 bytes
+# A pool is new when its whole history fits in one short page and starts this
+# recently. Old pools notify on every trade, so each unseen one is looked up once.
+AGE_CHECK_SIGNATURES = 100
+NEW_POOL_MAX_AGE_SECONDS = 60
+MAX_CONCURRENT_AGE_CHECKS = 10
 MARKET_DISCRIMINATOR = base58.b58encode(b"\xf1\x9am\x04\x11\xb1m\xbc").decode()
 QUOTE_MINT_SOL = base58.b58encode(
     bytes(Pubkey.from_string("So11111111111111111111111111111111111111112"))
 ).decode()
 
 
-async def fetch_existing_market_pubkeys():
-    headers = {"Content-Type": "application/json"}
+async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
+    """Whether a pool was created moments ago, from its transaction history.
+
+    A pool the RPC node has no confirmed transaction for yet counts as new: the
+    notification arrives at `processed`, ahead of the history.
+
+    Raises:
+        RuntimeError: If the RPC node returns an error
+    """
     body = {
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "getProgramAccounts",
-        "params": [
-            str(PUMP_AMM_PROGRAM_ID),
-            {
-                "encoding": "base64",
-                "commitment": "processed",
-                "filters": [
-                    {"dataSize": MARKET_ACCOUNT_LENGTH},
-                    {"memcmp": {"offset": 0, "bytes": MARKET_DISCRIMINATOR}},
-                    {"memcmp": {"offset": 75, "bytes": QUOTE_MINT_SOL}},
-                ],
-            },
-        ],
+        "method": "getSignaturesForAddress",
+        "params": [pubkey, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
     }
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(RPC_ENDPOINT, headers=headers, json=body) as resp:
-            res = await resp.json()
-            return {account["pubkey"] for account in res.get("result", [])}
+    async with session.post(RPC_ENDPOINT, json=body) as response:
+        reply = await response.json()
+    if "result" not in reply:
+        raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
+    history = reply["result"]
+    if len(history) >= AGE_CHECK_SIGNATURES:
+        return False
+    oldest = history[-1].get("blockTime") if history else None
+    return oldest is None or time.time() - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
 def parse_market_account_data(data):
@@ -119,9 +125,44 @@ def parse_market_account_data(data):
     return parsed_data
 
 
+async def report_if_new(
+    session: aiohttp.ClientSession,
+    checks: asyncio.Semaphore,
+    known_pubkeys: set[str],
+    pubkey: str,
+    slot: int,
+    parsed: dict,
+) -> None:
+    """Print a pool seen for the first time, unless it is an old one trading."""
+    try:
+        async with checks:
+            is_new = await is_new_pool(session, pubkey)
+    except Exception as e:
+        # Forget it, so its next notification is checked again.
+        known_pubkeys.discard(pubkey)
+        print(f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}")
+        return
+    if not is_new:
+        return
+    print("\n[INFO] New market account detected:")
+    print(f"  pubkey: {pubkey}")
+    print(f"  slot: {slot}")
+    for k, v in parsed.items():
+        print(f"  {k}: {v}")
+
+
 async def listen_new_markets():
-    known_pubkeys = await fetch_existing_market_pubkeys()
-    print(f"[INFO] Loaded {len(known_pubkeys)} existing markets")
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=15)
+    ) as session:
+        await _listen(session)
+
+
+async def _listen(session: aiohttp.ClientSession) -> None:
+    known_pubkeys: set[str] = set()
+    checks = asyncio.Semaphore(MAX_CONCURRENT_AGE_CHECKS)
+    # asyncio keeps only weak references to tasks; hold them until they finish.
+    tasks: set[asyncio.Task] = set()
 
     while True:
         try:
@@ -140,7 +181,6 @@ async def listen_new_markets():
                                 "commitment": "processed",
                                 "encoding": "base64",
                                 "filters": [
-                                    {"dataSize": MARKET_ACCOUNT_LENGTH},
                                     {
                                         "memcmp": {
                                             "offset": 0,
@@ -169,8 +209,8 @@ async def listen_new_markets():
                         slot = data["params"]["result"]["context"]["slot"]
 
                         if pubkey in known_pubkeys:
-                            # print("[INFO] Skipping already existed market...")
                             continue
+                        known_pubkeys.add(pubkey)
 
                         if not raw_account_data:
                             print("[ERROR] Account data is empty")
@@ -183,16 +223,15 @@ async def listen_new_markets():
                             if Pubkey.from_string(
                                 parsed.get("creator", "")
                             ).is_on_curve():
-                                print("[INFO] Skipping user-created market...")
                                 continue  # skip user-created pool
 
-                            print("\n[INFO] New market account detected:")
-                            print(f"  pubkey: {pubkey}")
-                            print(f"  slot: {slot}")
-                            for k, v in parsed.items():
-                                print(f"  {k}: {v}")
-
-                            known_pubkeys.add(pubkey)
+                            task = asyncio.create_task(
+                                report_if_new(
+                                    session, checks, known_pubkeys, pubkey, slot, parsed
+                                )
+                            )
+                            tasks.add(task)
+                            task.add_done_callback(tasks.discard)
                         except Exception as e:
                             print(f"[ERROR] Failed to decode account: {e}")
 

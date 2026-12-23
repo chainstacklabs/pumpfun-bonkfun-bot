@@ -127,7 +127,7 @@ def derive_creator_fee_vault(creator: Pubkey, quote_mint: Pubkey) -> Pubkey:
         creator: The pool creator's pubkey
         quote_mint: The quote token mint (WSOL)
     """
-    seeds = [bytes(creator), bytes(quote_mint)]
+    seeds = [b"creator_fee_vault_seed", bytes(creator), bytes(quote_mint)]
     creator_fee_vault_pda, _ = Pubkey.find_program_address(
         seeds, RAYDIUM_LAUNCHLAB_PROGRAM_ID
     )
@@ -140,7 +140,7 @@ def derive_platform_fee_vault(platform_config: Pubkey, quote_mint: Pubkey) -> Pu
     Args:
         quote_mint: The quote token mint (WSOL)
     """
-    seeds = [bytes(platform_config), bytes(quote_mint)]
+    seeds = [b"platform_fee_vault_seed", bytes(platform_config), bytes(quote_mint)]
     platform_fee_vault_pda, _ = Pubkey.find_program_address(
         seeds, RAYDIUM_LAUNCHLAB_PROGRAM_ID
     )

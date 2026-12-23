@@ -47,7 +47,11 @@ MARKET_DISCRIMINATOR = base58.b58encode(b"\xf1\x9am\x04\x11\xb1m\xbc").decode()
 # in idl/pump_fun_idl.json — first 8 bytes of sha256("event:CreatePoolEvent").
 # See cookbook/solana/anchor_calculate_discriminator.py.
 CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
-MARKET_ACCOUNT_LENGTH = 8 + 1 + 2 + 32 * 6 + 8 + 32 + 1 + 1  # Pool with is_mayhem_mode + is_cashback_coin = 245 bytes
+# A pool is new when its whole history fits in one short page and starts this
+# recently. Old pools notify on every trade, so each unseen one is looked up once.
+AGE_CHECK_SIGNATURES = 100
+NEW_POOL_MAX_AGE_SECONDS = 60
+MAX_CONCURRENT_AGE_CHECKS = 10
 
 
 class DetectionTracker:
@@ -286,34 +290,30 @@ class DetectionTracker:
 # ============ MARKET DETECTION METHODS ============
 
 
-async def fetch_existing_market_pubkeys():
-    """Fetch existing AMM market accounts from the blockchain
+async def is_new_pool(session: aiohttp.ClientSession, pubkey: str) -> bool:
+    """Whether a pool was created moments ago, from its transaction history.
 
-    Used to filter out already existing markets when detecting new ones
+    A pool the RPC node has no confirmed transaction for yet counts as new: the
+    notification arrives at `processed`, ahead of the history.
+
+    Raises:
+        RuntimeError: If the RPC node returns an error
     """
-    headers = {"Content-Type": "application/json"}
     body = {
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "getProgramAccounts",
-        "params": [
-            str(PUMP_AMM_PROGRAM_ID),
-            {
-                "encoding": "base64",
-                "commitment": "processed",
-                "filters": [
-                    {"dataSize": MARKET_ACCOUNT_LENGTH},
-                    {"memcmp": {"offset": 0, "bytes": MARKET_DISCRIMINATOR}},
-                    {"memcmp": {"offset": 75, "bytes": QUOTE_MINT_SOL}},
-                ],
-            },
-        ],
+        "method": "getSignaturesForAddress",
+        "params": [pubkey, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
     }
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(RPC_ENDPOINT, headers=headers, json=body) as resp:
-            res = await resp.json()
-            return {account["pubkey"] for account in res.get("result", [])}
+    async with session.post(RPC_ENDPOINT, json=body) as response:
+        reply = await response.json()
+    if "result" not in reply:
+        raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
+    history = reply["result"]
+    if len(history) >= AGE_CHECK_SIGNATURES:
+        return False
+    oldest = history[-1].get("blockTime") if history else None
+    return oldest is None or time.time() - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
 def parse_market_account_data(data):
@@ -556,15 +556,56 @@ async def listen_for_migrations(wss_url, provider_name, tracker, known_events=No
             await asyncio.sleep(5)
 
 
-async def listen_for_markets(wss_url, provider_name, tracker, known_markets):
+class PoolAges:
+    """Whether each pool is new, looked up once however many providers report it."""
+
+    def __init__(self, session: aiohttp.ClientSession) -> None:
+        self._session = session
+        self._limit = asyncio.Semaphore(MAX_CONCURRENT_AGE_CHECKS)
+        self._lookups: dict[str, asyncio.Task] = {}
+
+    async def is_new(self, pubkey: str) -> bool:
+        """The answer for one pool, from the first lookup made for it."""
+        if pubkey not in self._lookups:
+            self._lookups[pubkey] = asyncio.create_task(self._look_up(pubkey))
+        return await self._lookups[pubkey]
+
+    async def _look_up(self, pubkey: str) -> bool:
+        async with self._limit:
+            return await is_new_pool(self._session, pubkey)
+
+
+async def record_market_if_new(  # noqa: PLR0913, PLR0917 - one detection's facts
+    tracker: DetectionTracker,
+    provider_name: str,
+    ages: PoolAges,
+    pubkey: str,
+    base_mint: str,
+    seen: float,
+) -> None:
+    """Record a detection at the time it was `seen`, unless the pool is an old one."""
+    try:
+        if await ages.is_new(pubkey):
+            tracker.add_market(base_mint, provider_name, seen)
+    except Exception as e:
+        print(f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}")
+
+
+async def listen_for_markets(
+    wss_url: str, provider_name: str, tracker: DetectionTracker, ages: PoolAges
+) -> None:
     """Listen for new market accounts via WebSocket
 
     Args:
         wss_url: WebSocket URL to connect to
         provider_name: Name of the RPC provider
         tracker: DetectionTracker instance to record events
-        known_markets: Set of already known market pubkeys to prevent duplicates
+        ages: PoolAges shared by every provider, which tells new pools from old
     """
+    # asyncio keeps only weak references to tasks; hold them until they finish.
+    checks = set()
+    # Kept across reconnects, or a pool would be recorded again at a later time.
+    provider_known = set()
     while True:
         try:
             print(f"[INFO] Connecting market listener to {provider_name}...")
@@ -583,7 +624,6 @@ async def listen_for_markets(wss_url, provider_name, tracker, known_markets):
                                 "commitment": "processed",
                                 "encoding": "base64",
                                 "filters": [
-                                    {"dataSize": MARKET_ACCOUNT_LENGTH},
                                     {
                                         "memcmp": {
                                             "offset": 0,
@@ -600,13 +640,11 @@ async def listen_for_markets(wss_url, provider_name, tracker, known_markets):
                 await websocket.recv()  # Get subscription confirmation
                 print(f"[INFO] Market listener active for {provider_name}")
 
-                # Track events already seen by this provider
-                provider_known = set()
-
                 while True:
                     try:
                         # Receive WebSocket message
                         msg = await websocket.recv()
+                        seen = time.time()
                         data = json.loads(msg)
                         tracker.increment_market_messages(provider_name)
 
@@ -621,8 +659,8 @@ async def listen_for_markets(wss_url, provider_name, tracker, known_markets):
                             0
                         ]
 
-                        # Skip if we've already processed this market (either globally or for this provider)
-                        if pubkey in known_markets or pubkey in provider_known:
+                        # Skip a market this provider already reported
+                        if pubkey in provider_known:
                             continue
                         provider_known.add(pubkey)
 
@@ -648,11 +686,18 @@ async def listen_for_markets(wss_url, provider_name, tracker, known_markets):
                             # Record the market detection
                             base_mint = parsed.get("base_mint")
                             if base_mint:
-                                ts = time.time()
-                                tracker.add_market(base_mint, provider_name, ts)
-
-                                # Add to the shared known markets to avoid duplicate processing
-                                known_markets.add(pubkey)
+                                check = asyncio.create_task(
+                                    record_market_if_new(
+                                        tracker,
+                                        provider_name,
+                                        ages,
+                                        pubkey,
+                                        base_mint,
+                                        seen,
+                                    )
+                                )
+                                checks.add(check)
+                                check.add_done_callback(checks.discard)
 
                         except Exception as e:
                             print(f"[ERROR] Failed to decode account: {e}")
@@ -688,10 +733,9 @@ async def run_comparison_test(
         market_wss_endpoints: Dict of {provider_name: wss_url} for market listeners
         test_duration: How long to run the test in seconds (default: 10 minutes)
     """
-    # Initialize our tracker and fetch existing markets to avoid duplicates
     tracker = DetectionTracker()
-    known_markets = await fetch_existing_market_pubkeys()
-    print(f"[INFO] Loaded {len(known_markets)} existing markets")
+    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+    ages = PoolAges(session)
 
     known_migration_events = set()
     tasks = []
@@ -710,7 +754,7 @@ async def run_comparison_test(
     for provider_name, wss_url in market_wss_endpoints.items():
         print(f"[INFO] Starting market listener for {provider_name}")
         task = asyncio.create_task(
-            listen_for_markets(wss_url, provider_name, tracker, known_markets)
+            listen_for_markets(wss_url, provider_name, tracker, ages)
         )
         tasks.append(task)
 
@@ -722,6 +766,7 @@ async def run_comparison_test(
         task.cancel()
 
     await asyncio.gather(*tasks, return_exceptions=True)
+    await session.close()
     tracker.print_summary()
 
 

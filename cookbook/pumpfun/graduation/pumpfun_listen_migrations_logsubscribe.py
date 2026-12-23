@@ -17,11 +17,13 @@ import base64
 import json
 import os
 import struct
+from collections import OrderedDict
 
 import base58
 import websockets
 from dotenv import load_dotenv
 from solders.pubkey import Pubkey
+from solders.signature import Signature
 
 load_dotenv()
 
@@ -39,6 +41,23 @@ MIGRATION_PROGRAM_ID = Pubkey.from_string(
 # in idl/pump_fun_idl.json — first 8 bytes of sha256("event:CreatePoolEvent").
 # See cookbook/solana/anchor_calculate_discriminator.py.
 CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
+
+
+# A node can send the same notification more than once. Remember this many.
+SEEN_SIGNATURES_LIMIT = 10_000
+# Now and then a node sends logs under the all-zero signature. No landed
+# transaction has it, so what those logs announce can't be relied on.
+UNSIGNED = str(Signature.default())
+
+
+def first_time(seen: OrderedDict[str, None], signature: str) -> bool:
+    """Whether this is the first notification under a real signature."""
+    if signature == UNSIGNED or signature in seen:
+        return False
+    seen[signature] = None
+    if len(seen) > SEEN_SIGNATURES_LIMIT:
+        seen.popitem(last=False)
+    return True
 
 
 def parse_migrate_instruction(data):
@@ -147,6 +166,7 @@ def print_transaction_details(log_data):
 
 
 async def listen_for_migrations():
+    seen: OrderedDict[str, None] = OrderedDict()
     while True:
         try:
             print("\n[INFO] Connecting to WebSocket ...")
@@ -181,7 +201,9 @@ async def listen_for_migrations():
                             log_data = data["params"]["result"]["value"]
                             logs = log_data.get("logs", [])
 
-                            signature = log_data.get("signature", "N/A")
+                            signature = log_data["signature"]
+                            if not first_time(seen, signature):
+                                continue
                             print(f"\n[INFO] Transaction signature: {signature}")
 
                             if is_transaction_successful(logs):

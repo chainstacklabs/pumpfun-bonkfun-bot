@@ -23,11 +23,13 @@ import base64
 import json
 import os
 import struct
+from collections import OrderedDict
 
 import base58
 import websockets
 from dotenv import load_dotenv
 from solders.pubkey import Pubkey
+from solders.signature import Signature
 
 load_dotenv()
 
@@ -57,6 +59,23 @@ CREATE_EVENT_DISCRIMINATOR = bytes([27, 114, 169, 77, 222, 235, 99, 118])
 # The two log lines the pump.fun program writes when it creates a coin.
 CREATE_LOG = "Program log: Instruction: Create"
 CREATE_V2_LOG = "Program log: Instruction: CreateV2"
+
+
+# A node can send the same notification more than once. Remember this many.
+SEEN_SIGNATURES_LIMIT = 10_000
+# Now and then a node sends logs under the all-zero signature. No landed
+# transaction has it, so what those logs announce can't be relied on.
+UNSIGNED = str(Signature.default())
+
+
+def first_time(seen: OrderedDict[str, None], signature: str) -> bool:
+    """Whether this is the first notification under a real signature."""
+    if signature == UNSIGNED or signature in seen:
+        return False
+    seen[signature] = None
+    if len(seen) > SEEN_SIGNATURES_LIMIT:
+        seen.popitem(last=False)
+    return True
 
 
 def print_token_info(
@@ -216,6 +235,7 @@ def parse_create_v2_instruction(data):
 
 
 async def listen_for_new_tokens():
+    seen: OrderedDict[str, None] = OrderedDict()
     while True:
         try:
             async with websockets.connect(
@@ -259,7 +279,9 @@ async def listen_for_new_tokens():
                             is_create = CREATE_LOG in logs
                             is_create_v2 = CREATE_V2_LOG in logs
 
-                            if is_create or is_create_v2:
+                            if (is_create or is_create_v2) and first_time(
+                                seen, log_data["signature"]
+                            ):
                                 for log in logs:
                                     if "Program data:" in log:
                                         try:
