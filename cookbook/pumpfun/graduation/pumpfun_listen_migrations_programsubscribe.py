@@ -39,6 +39,8 @@ PUMP_AMM_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52F
 AGE_CHECK_SIGNATURES = 1000
 NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
+AGE_CHECK_ATTEMPTS = 3
+AGE_CHECK_RETRY_SECONDS = 1
 MARKET_DISCRIMINATOR = base58.b58encode(b"\xf1\x9am\x04\x11\xb1m\xbc").decode()
 QUOTE_MINT_SOL = base58.b58encode(
     bytes(Pubkey.from_string("So11111111111111111111111111111111111111112"))
@@ -56,27 +58,31 @@ async def is_new_pool(
     Raises:
         RuntimeError: If the RPC node returns an error
     """
-    body = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getSignaturesForAddress",
-        "params": [creator, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
-    }
-    async with session.post(RPC_ENDPOINT, json=body) as response:
-        reply = await response.json()
-    if "result" not in reply:
-        raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
-    history = reply["result"]
-    # Failed attempts to migrate can come before the one that created the pool.
-    landed = [
-        entry["blockTime"]
-        for entry in history
-        if entry.get("err") is None and entry.get("blockTime")
-    ]
-    if not landed:
-        # A full page of failures says more came before it: not a new pool.
-        return len(history) < AGE_CHECK_SIGNATURES
-    return seen - min(landed) <= NEW_POOL_MAX_AGE_SECONDS
+    options = {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}
+    while True:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getSignaturesForAddress",
+            "params": [creator, options],
+        }
+        async with session.post(RPC_ENDPOINT, json=body) as response:
+            reply = await response.json()
+        if "result" not in reply:
+            raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
+        page = reply["result"]
+        # Failed attempts to migrate can come before the one that created the pool.
+        if any(
+            entry.get("err") is None
+            and entry.get("blockTime")
+            and entry["blockTime"] < seen - NEW_POOL_MAX_AGE_SECONDS
+            for entry in page
+        ):
+            return False
+        if len(page) < AGE_CHECK_SIGNATURES:
+            return True
+        # Later calls can fill a page: they succeed without creating a pool.
+        options = {**options, "before": page[-1]["signature"]}
 
 
 def parse_market_account_data(data):
@@ -144,14 +150,20 @@ async def report_if_new(
     parsed: dict,
 ) -> None:
     """Print a pool seen for the first time, unless it is an old one trading."""
-    try:
-        async with checks:
-            is_new = await is_new_pool(session, parsed["creator"], seen)
-    except Exception as e:
-        # Forget it, so its next notification is checked again.
-        known_pubkeys.discard(pubkey)
-        print(f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}")
-        return
+    for attempt in range(1, AGE_CHECK_ATTEMPTS + 1):
+        try:
+            async with checks:
+                is_new = await is_new_pool(session, parsed["creator"], seen)
+            break
+        except Exception as e:
+            if attempt == AGE_CHECK_ATTEMPTS:
+                # Forget it, so its next notification is checked again.
+                known_pubkeys.discard(pubkey)
+                print(
+                    f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}"
+                )
+                return
+        await asyncio.sleep(AGE_CHECK_RETRY_SECONDS)
     if not is_new:
         return
     print("\n[INFO] New market account detected:")

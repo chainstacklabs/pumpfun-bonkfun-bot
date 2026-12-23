@@ -18,6 +18,7 @@ import json
 import os
 import struct
 import time
+from typing import NamedTuple
 
 import aiohttp
 import base58
@@ -51,7 +52,6 @@ CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
 # read off its creator, the coin's own pool authority, which no trade names: a new
 # pool itself can collect hundreds of transactions within seconds.
 AGE_CHECK_SIGNATURES = 1000
-NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
 AGE_CHECK_ATTEMPTS = 3
 AGE_CHECK_RETRY_SECONDS = 1
@@ -67,6 +67,8 @@ class DetectionTracker:
         self.markets = {}  # {base_mint: {provider: timestamp}}
         self.migration_messages = {}  # {provider: count}
         self.market_messages = {}  # {provider: count}
+        # (base_mint, provider) of markets seen but not told new from old yet
+        self.unchecked = set()
         self.start_time = time.time()
 
     def add_migration(self, base_mint, provider, timestamp):
@@ -140,6 +142,11 @@ class DetectionTracker:
                 f"{provider:<22} | {migration_count:<18} | {market_count:<14} | {total}"
             )
         print()
+
+        if self.unchecked:
+            left_out = [f"{mint} ({provider})" for mint, provider in self.unchecked]
+            print("=== Left Out: Age Check Failed or Unfinished ===")
+            print(*sorted(left_out), "", sep="\n")
 
         print("=== Migration Event Provider Performance ===")
         self._print_provider_performance(self.migrations)
@@ -296,9 +303,9 @@ class DetectionTracker:
 
 
 async def is_new_pool(
-    session: aiohttp.ClientSession, creator: str, seen: float
+    session: aiohttp.ClientSession, creator: str, started: float
 ) -> bool:
-    """Whether a pool was created moments before `seen`, from its creator's history.
+    """Whether a pool was created since `started`, from its creator's history.
 
     A creator the RPC node has no landed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
@@ -306,27 +313,31 @@ async def is_new_pool(
     Raises:
         RuntimeError: If the RPC node returns an error
     """
-    body = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "getSignaturesForAddress",
-        "params": [creator, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
-    }
-    async with session.post(RPC_ENDPOINT, json=body) as response:
-        reply = await response.json()
-    if "result" not in reply:
-        raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
-    history = reply["result"]
-    # Failed attempts to migrate can come before the one that created the pool.
-    landed = [
-        entry["blockTime"]
-        for entry in history
-        if entry.get("err") is None and entry.get("blockTime")
-    ]
-    if not landed:
-        # A full page of failures says more came before it: not a new pool.
-        return len(history) < AGE_CHECK_SIGNATURES
-    return seen - min(landed) <= NEW_POOL_MAX_AGE_SECONDS
+    options = {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}
+    while True:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getSignaturesForAddress",
+            "params": [creator, options],
+        }
+        async with session.post(RPC_ENDPOINT, json=body) as response:
+            reply = await response.json()
+        if "result" not in reply:
+            raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
+        page = reply["result"]
+        # Failed attempts to migrate can come before the one that created the pool.
+        if any(
+            entry.get("err") is None
+            and entry.get("blockTime")
+            and entry["blockTime"] < int(started)
+            for entry in page
+        ):
+            return False
+        if len(page) < AGE_CHECK_SIGNATURES:
+            return True
+        # Later calls can fill a page: they succeed without creating a pool.
+        options = {**options, "before": page[-1]["signature"]}
 
 
 def parse_market_account_data(data):
@@ -570,17 +581,21 @@ async def listen_for_migrations(wss_url, provider_name, tracker, known_events=No
 
 
 class PoolAges:
-    """Whether each pool is new, looked up once however many providers report it."""
+    """Whether each pool was created during the run that began at `started`.
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
+    Each is looked up once, however many providers report it.
+    """
+
+    def __init__(self, session: aiohttp.ClientSession, started: float) -> None:
         self._session = session
+        self._started = started
         self._limit = asyncio.Semaphore(MAX_CONCURRENT_AGE_CHECKS)
         self._lookups: dict[str, asyncio.Task] = {}
         # Detections waiting for an answer. asyncio keeps only weak references to
         # tasks, and the end of the test waits for these.
         self.pending: set[asyncio.Task] = set()
 
-    async def is_new(self, creator: str, seen: float) -> bool:
+    async def is_new(self, creator: str) -> bool:
         """The answer for one pool's creator, shared by every provider that asks.
 
         Raises:
@@ -588,7 +603,7 @@ class PoolAges:
         """
         lookup = self._lookups.get(creator)
         if lookup is None:
-            lookup = asyncio.create_task(self._look_up(creator, seen))
+            lookup = asyncio.create_task(self._look_up(creator))
             self._lookups[creator] = lookup
         try:
             return await lookup
@@ -597,30 +612,48 @@ class PoolAges:
                 del self._lookups[creator]
             raise
 
-    async def _look_up(self, creator: str, seen: float) -> bool:
+    async def _look_up(self, creator: str) -> bool:
         async with self._limit:
             for _ in range(AGE_CHECK_ATTEMPTS - 1):
                 try:
-                    return await is_new_pool(self._session, creator, seen)
+                    return await is_new_pool(self._session, creator, self._started)
                 except Exception:
                     await asyncio.sleep(AGE_CHECK_RETRY_SECONDS)
-            return await is_new_pool(self._session, creator, seen)
+            return await is_new_pool(self._session, creator, self._started)
 
 
-async def record_market_if_new(  # noqa: PLR0913, PLR0917 - one detection's facts
+class MarketSighting(NamedTuple):
+    """A pool account as one provider first reported it."""
+
+    provider: str
+    pubkey: str
+    creator: str
+    base_mint: str
+    seen: float
+
+
+async def record_market_if_new(
     tracker: DetectionTracker,
-    provider_name: str,
     ages: PoolAges,
-    creator: str,
-    base_mint: str,
-    seen: float,
+    provider_known: set[str],
+    sighting: MarketSighting,
 ) -> None:
-    """Record a detection at the time it was `seen`, unless the pool is an old one."""
+    """Record a detection at the time it was seen, unless the pool is an old one."""
+    key = (sighting.base_mint, sighting.provider)
+    tracker.unchecked.add(key)
     try:
-        if await ages.is_new(creator, seen):
-            tracker.add_market(base_mint, provider_name, seen)
+        is_new = await ages.is_new(sighting.creator)
     except Exception as e:
-        print(f"[ERROR] Could not check the age of {base_mint}'s pool: {type(e).__name__}")
+        # Forget it, so its next notification is checked again.
+        provider_known.discard(sighting.pubkey)
+        print(
+            f"[ERROR] {sighting.provider}: could not check the age of "
+            f"{sighting.base_mint}'s pool: {type(e).__name__}"
+        )
+        return
+    tracker.unchecked.discard(key)
+    if is_new:
+        tracker.add_market(sighting.base_mint, sighting.provider, sighting.seen)
 
 
 async def listen_for_markets(
@@ -636,6 +669,8 @@ async def listen_for_markets(
     """
     # Kept across reconnects, or a pool would be recorded again at a later time.
     provider_known = set()
+    # Kept when a check fails, so a later one still records the first sight.
+    first_seen = {}
     while True:
         try:
             print(f"[INFO] Connecting market listener to {provider_name}...")
@@ -719,11 +754,15 @@ async def listen_for_markets(
                                 check = asyncio.create_task(
                                     record_market_if_new(
                                         tracker,
-                                        provider_name,
                                         ages,
-                                        parsed["creator"],
-                                        base_mint,
-                                        seen,
+                                        provider_known,
+                                        MarketSighting(
+                                            provider_name,
+                                            pubkey,
+                                            parsed["creator"],
+                                            base_mint,
+                                            first_seen.setdefault(pubkey, seen),
+                                        ),
                                     )
                                 )
                                 ages.pending.add(check)
@@ -765,7 +804,7 @@ async def run_comparison_test(
     """
     tracker = DetectionTracker()
     session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-    ages = PoolAges(session)
+    ages = PoolAges(session, tracker.start_time)
 
     known_migration_events = set()
     tasks = []
@@ -800,11 +839,9 @@ async def run_comparison_test(
         _, unfinished = await asyncio.wait(
             set(ages.pending), timeout=AGE_CHECK_DRAIN_SECONDS
         )
-        if unfinished:
-            print(f"[WARN] {len(unfinished)} pool(s) left out: age check unfinished")
-            for check in unfinished:
-                check.cancel()
-            await asyncio.gather(*unfinished, return_exceptions=True)
+        for check in unfinished:
+            check.cancel()
+        await asyncio.gather(*unfinished, return_exceptions=True)
     await session.close()
     tracker.print_summary()
 

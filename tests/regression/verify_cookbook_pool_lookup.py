@@ -15,22 +15,29 @@ Offline machine checks, no network and no funds moved:
   B. The listeners subscribe with no `dataSize` filter.
   C. A pool's age is asked of its creator, not the pool, whose history a busy
      launch floods. One with no history yet, or whose first landed transaction
-     came just before it was seen, is new, however late the check runs and
-     however many attempts failed before; an old one, or one with a full page of
-     failures alone, is not; an RPC error is raised rather than read as either.
+     is recent, is new, however late the check runs and however many attempts
+     failed before. An old one is not, even behind full pages of later calls,
+     which succeed without creating a pool. An RPC error is raised rather than
+     read as either.
   D. The logs listeners report a transaction once, never one that reverted, and
      never the all-zero signature; a revert does not hide a later success.
   E. The comparison tool retries a failed age check, shares one answer between
      providers, and asks again after every attempt failed.
+  F. A pool whose age check failed is not lost: the cookbook listener retries on
+     its own, and both listeners check it again on its next notification, from
+     the time it was first seen. The comparison names a detection it could not
+     check in its summary.
 
 Usage:
     uv run tests/regression/verify_cookbook_pool_lookup.py
 """
 
 import asyncio
+import base64
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sys
@@ -155,14 +162,20 @@ def check_b_no_account_size_filter() -> bool:
 
 
 class _Session:
-    """An aiohttp session whose every POST returns one JSON reply."""
+    """An aiohttp session serving one address's history in pages, or an error."""
 
-    def __init__(self, reply: dict) -> None:
-        self.reply = reply
-        self.asked: str | None = None
+    def __init__(self, history: list[dict], error: dict | None = None) -> None:
+        self.history = [{**e, "signature": str(i)} for i, e in enumerate(history)]
+        self.error = error
+        self.reply: dict = {}
+        self.asked: set[str] = set()
 
     def post(self, _url: str | None, json: dict) -> "_Session":
-        self.asked = json["params"][0]
+        address, options = json["params"]
+        self.asked.add(address)
+        start = int(options["before"]) + 1 if "before" in options else 0
+        page = self.history[start : start + options["limit"]]
+        self.reply = {"error": self.error} if self.error else {"result": page}
         return self
 
     async def __aenter__(self) -> "_Session":
@@ -181,22 +194,33 @@ async def check_c_new_pools_by_history() -> bool:
     for path in POOL_LISTENERS:
         module = _load(path)
         full = module.AGE_CHECK_SIGNATURES
+        # The cookbook listener takes when the pool was seen and allows it a
+        # minute; the comparison takes the time its run started.
+        allowed = getattr(module, "NEW_POOL_MAX_AGE_SECONDS", 0)
+        fresh, failed = {"blockTime": now}, {"blockTime": now, "err": {}}
+        old = {"blockTime": now - 86_400}
         cases = (
             ([], now, True),
-            ([{"blockTime": now}, {"blockTime": now - 5}], now, True),
+            ([fresh, {"blockTime": now - 5}], now, True),
             ([{"blockTime": now - 600}], now - 599, True),
-            ([{"blockTime": now}, {"blockTime": now - 90, "err": {}}], now, True),
-            ([{"blockTime": now}, {"blockTime": now - 86_400}], now, False),
-            ([{"blockTime": now}, *[{"blockTime": now, "err": {}}] * 999], now, True),
-            ([{"blockTime": now - 86_400}, {"blockTime": None}], now, False),
-            ([{"blockTime": now, "err": {}}] * full, now, False),
+            ([fresh, {"blockTime": now - 90, "err": {}}], now, True),
+            ([{"blockTime": now - 61}], now, False),
+            ([fresh, old], now, False),
+            ([fresh, *[failed] * (full - 1)], now, True),
+            ([old, {"blockTime": None}], now, False),
+            ([failed] * full, now, True),
+            ([*[failed] * full, fresh], now, True),
+            ([*[failed] * full, old], now, False),
+            ([*[fresh] * full, old], now, False),
+            ([*[fresh] * full * 2, old], now, False),
         )
         for history, seen, expected in cases:
-            session = _Session({"result": history})
-            ok &= await module.is_new_pool(session, "creator", seen) is expected
-            ok &= session.asked == "creator"
+            session = _Session(history)
+            since = seen if allowed else seen - 60
+            ok &= await module.is_new_pool(session, "creator", since) is expected
+            ok &= session.asked == {"creator"}
         try:
-            await module.is_new_pool(_Session({"error": {"code": 429}}), "pool", now)
+            await module.is_new_pool(_Session([], {"code": 429}), "creator", now)
             ok = False
         except RuntimeError:
             pass
@@ -219,6 +243,8 @@ class _Socket:
         return None
 
     async def recv(self) -> str:
+        for _ in range(50):  # let the checks the last frame started finish
+            await asyncio.sleep(0)
         for frame in self.frames:
             return json.dumps(frame)
         raise asyncio.CancelledError
@@ -294,18 +320,97 @@ async def check_e_failed_age_checks_are_retried() -> bool:
         return outcome
 
     module.is_new_pool = scripted
-    ages = module.PoolAges(None)
+    ages = module.PoolAges(None, 0)
     outcomes[:] = [None, True]
-    answers = await asyncio.gather(ages.is_new("a", 0), ages.is_new("a", 0))
+    answers = await asyncio.gather(ages.is_new("a"), ages.is_new("a"))
     ok = answers == [True, True] and calls == 2  # noqa: PLR2004 - one retry
     outcomes[:] = [None] * module.AGE_CHECK_ATTEMPTS
     try:
-        await ages.is_new("b", 0)
+        await ages.is_new("b")
         ok = False
     except RuntimeError:
         pass
     outcomes[:] = [True]
-    return ok and await ages.is_new("b", 0)
+    return ok and await ages.is_new("b")
+
+
+def _pool_frame(pubkey: str, base_mint: Pubkey) -> dict:
+    """A programSubscribe notification for a pool a program created."""
+    creator = Pubkey.find_program_address([b"pool-authority"], base_mint)[0]
+    keys = (creator, base_mint, *[Pubkey.default()] * 5)
+    data = bytes(11) + b"".join(map(bytes, keys)) + bytes(42)
+    account = {"data": [base64.b64encode(data).decode(), "base64"]}
+    value = {"pubkey": pubkey, "account": account}
+    return {
+        "method": "programNotification",
+        "params": {"result": {"context": {"slot": 1}, "value": value}},
+    }
+
+
+async def _run_pool_listener(
+    module: ModuleType, listen: str, args: tuple, failures: int, notifications: int
+) -> tuple[list[float], str]:
+    """Feed a listener one pool whose first `failures` age checks fail.
+
+    Returns:
+        The time given to each check that the cookbook made, and the output
+    """
+    times: list[float] = []
+
+    async def scripted(_session: object, _creator: str, since: float) -> bool:
+        times.append(since)
+        if len(times) <= failures:
+            raise RuntimeError
+        return True
+
+    clock = itertools.count(1000)
+    frames = [_pool_frame("pool", Pubkey.from_string(POOLS[0][0]))] * notifications
+    module.is_new_pool = scripted
+    module.AGE_CHECK_RETRY_SECONDS = 0
+    module.time = SimpleNamespace(time=lambda: next(clock))
+    module.websockets = SimpleNamespace(
+        connect=lambda *_a, **_k: _Socket(frames),
+        ConnectionClosed=ConnectionError,
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.suppress(asyncio.CancelledError):
+        await getattr(module, listen)(*args)
+    return times, out.getvalue()
+
+
+async def check_f_a_failed_check_loses_no_pool() -> bool:
+    mint = POOLS[0][0]
+    ok = True
+    # (failed checks, notifications, whether the pool is reported)
+    for failures, notifications, reported in (
+        (2, 1, True),
+        (3, 1, False),
+        (3, 2, True),
+    ):
+        module = _load(POOL_LISTENERS[0])
+        times, out = await _run_pool_listener(
+            module, "_listen", (None,), failures, notifications
+        )
+        ok &= out.count("New market account detected") == int(reported)
+        ok &= len(set(times)) == 1
+
+        module = _load(POOL_LISTENERS[1])
+        tracker = module.DetectionTracker()
+        ages = module.PoolAges(None, 0)
+        await _run_pool_listener(
+            module,
+            "listen_for_markets",
+            ("", "provider", tracker, ages),
+            failures,
+            notifications,
+        )
+        # The scripted clock starts at 1000, when the first frame arrives.
+        ok &= tracker.markets == ({mint: {"provider": 1000}} if reported else {})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tracker.print_summary()
+        ok &= (f"{mint} (provider)" in out.getvalue()) is not reported
+    return ok
 
 
 def main() -> None:
@@ -320,6 +425,9 @@ def main() -> None:
         "D: each transaction once, no reverted or unsigned one": check_d_transactions_once(),
         "E: failed age checks are retried": asyncio.run(
             check_e_failed_age_checks_are_retried()
+        ),
+        "F: a failed age check loses no pool": asyncio.run(
+            check_f_a_failed_check_loses_no_pool()
         ),
     }
     for name, passed in results.items():
