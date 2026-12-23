@@ -50,7 +50,7 @@ CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
 # Old pools notify on every trade, so each unseen one is looked up once. Its age is
 # read off its creator, the coin's own pool authority, which no trade names: a new
 # pool itself can collect hundreds of transactions within seconds.
-AGE_CHECK_SIGNATURES = 100
+AGE_CHECK_SIGNATURES = 1000
 NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
 AGE_CHECK_ATTEMPTS = 3
@@ -317,12 +317,16 @@ async def is_new_pool(
     if "result" not in reply:
         raise RuntimeError(f"getSignaturesForAddress failed: {reply.get('error')}")
     history = reply["result"]
-    if len(history) >= AGE_CHECK_SIGNATURES:
-        return False
     # Failed attempts to migrate can come before the one that created the pool.
-    landed = [entry for entry in history if entry.get("err") is None]
-    oldest = landed[-1].get("blockTime") if landed else None
-    return oldest is None or seen - oldest <= NEW_POOL_MAX_AGE_SECONDS
+    landed = [
+        entry["blockTime"]
+        for entry in history
+        if entry.get("err") is None and entry.get("blockTime")
+    ]
+    if not landed:
+        # A full page of failures says more came before it: not a new pool.
+        return len(history) < AGE_CHECK_SIGNATURES
+    return seen - min(landed) <= NEW_POOL_MAX_AGE_SECONDS
 
 
 def parse_market_account_data(data):

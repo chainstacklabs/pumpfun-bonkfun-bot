@@ -16,8 +16,8 @@ Offline machine checks, no network and no funds moved:
   C. A pool's age is asked of its creator, not the pool, whose history a busy
      launch floods. One with no history yet, or whose first landed transaction
      came just before it was seen, is new, however late the check runs and
-     whatever failed before; one with a full page of history, or an old one, is
-     not; an RPC error is raised rather than read as either.
+     however many attempts failed before; an old one, or one with a full page of
+     failures alone, is not; an RPC error is raised rather than read as either.
   D. The logs listeners report a transaction once, never one that reverted, and
      never the all-zero signature; a revert does not hide a later success.
   E. The comparison tool retries a failed age check, shares one answer between
@@ -187,7 +187,9 @@ async def check_c_new_pools_by_history() -> bool:
             ([{"blockTime": now - 600}], now - 599, True),
             ([{"blockTime": now}, {"blockTime": now - 90, "err": {}}], now, True),
             ([{"blockTime": now}, {"blockTime": now - 86_400}], now, False),
-            ([{"blockTime": now}] * full, now, False),
+            ([{"blockTime": now}, *[{"blockTime": now, "err": {}}] * 999], now, True),
+            ([{"blockTime": now - 86_400}, {"blockTime": None}], now, False),
+            ([{"blockTime": now, "err": {}}] * full, now, False),
         )
         for history, seen, expected in cases:
             session = _Session({"result": history})
