@@ -649,7 +649,7 @@ def check_i_letsbonk_scripts_quote_the_current_price() -> bool:
                     pool, tokens, 0
                 )
                 ok &= buy_amount_out(pool, needed, rate) >= tokens
-                ok &= buy_amount_out(pool, needed - 2, rate) < tokens
+                ok &= buy_amount_out(pool, needed - 1, rate) < tokens
             for tokens in (1_000_000_000, 123_456_789_012):
                 paid = sell_amount_out(pool, tokens, rate)
                 quote = sell_in.calculate_minimum_amount_out_from_pool_state
@@ -658,7 +658,7 @@ def check_i_letsbonk_scripts_quote_the_current_price() -> bool:
                     pool, paid, 0
                 )
                 ok &= sell_amount_out(pool, needed, rate) >= paid
-                ok &= needed <= tokens
+                ok &= sell_amount_out(pool, needed - 1, rate) < paid
     return ok
 
 
