@@ -54,6 +54,12 @@ DEFAULT_SLIPPAGE = 0.25
 # Transaction parameters
 SHARE_FEE_RATE = 0
 
+# The curve fee is a rate from each config, in parts per million.
+FEE_RATE_DENOMINATOR = 1_000_000
+GLOBAL_TRADE_FEE_RATE_OFFSET = 8 + 8 + 1 + 2 + 8
+PLATFORM_FEE_RATE_OFFSET = 8 + 8 + 32 + 32 + 3 * 8
+PLATFORM_CREATOR_FEE_RATE_OFFSET = PLATFORM_FEE_RATE_OFFSET + 8 + 64 + 256 + 256 + 32
+
 # Program IDs and addresses from Raydium LaunchLab
 RAYDIUM_LAUNCHLAB_PROGRAM_ID = Pubkey.from_string(
     "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
@@ -197,6 +203,20 @@ async def get_pool_state_data(client: AsyncClient, pool_state: Pubkey) -> dict |
     except Exception as e:
         print(f"Error getting pool state data: {e}")
         return None
+
+
+async def get_fee_rate(client: AsyncClient, platform_config: Pubkey) -> int:
+    """Read the total curve fee, in parts per million: trade, platform and creator."""
+    global_info, platform_info = (
+        await client.get_multiple_accounts([GLOBAL_CONFIG, platform_config])
+    ).value
+    return (
+        struct.unpack_from("<Q", global_info.data, GLOBAL_TRADE_FEE_RATE_OFFSET)[0]
+        + struct.unpack_from("<Q", platform_info.data, PLATFORM_FEE_RATE_OFFSET)[0]
+        + struct.unpack_from(
+            "<Q", platform_info.data, PLATFORM_CREATOR_FEE_RATE_OFFSET
+        )[0]
+    )
 
 
 def get_associated_token_address(owner: Pubkey, mint: Pubkey) -> Pubkey:
@@ -353,7 +373,7 @@ def calculate_maximum_amount_in_from_pool_state(
     This is for selling base tokens to get an exact amount of quote tokens (WSOL).
 
     Args:
-        pool_state_data: Decoded pool state data containing reserves
+        pool_state_data: Decoded pool state data containing reserves, plus `fee_rate`
         amount_out: Amount of quote tokens (WSOL) desired to receive
         slippage_tolerance: Slippage tolerance as a decimal (0.25 = 25%)
 
@@ -373,19 +393,23 @@ def calculate_maximum_amount_in_from_pool_state(
         print(f"  Real Base: {real_base:,}")
         print(f"  Real Quote: {real_quote:,}")
 
-        # Use virtual reserves for bonding curve calculation
-        # For selling base tokens to get exact quote: amount_in = (amount_out * virtual_base) / (virtual_quote - amount_out)
-        # This is the inverse of the sell formula
+        # The virtual reserves are fixed at launch; the real ones record every
+        # trade since, so the current price needs both.
+        base_reserve = virtual_base - real_base
+        quote_reserve = virtual_quote + real_quote
+        fee_rate = pool_state_data["fee_rate"]
+        print(f"  Curve fee: {fee_rate / FEE_RATE_DENOMINATOR:.2%}")
 
-        # Calculate required input using constant product formula
-        numerator = amount_out * virtual_base
-        denominator = virtual_quote - amount_out
-
-        if denominator <= 0:
+        # What the curve has to pay so that this much is left after the fee, then
+        # the tokens that buys. Both round up.
+        gross_out = -(
+            -amount_out * FEE_RATE_DENOMINATOR // (FEE_RATE_DENOMINATOR - fee_rate)
+        )
+        if quote_reserve <= gross_out:
             print("Error: Amount out is too large for current pool state")
             return None
 
-        expected_input = numerator // denominator
+        expected_input = -(-gross_out * base_reserve // (quote_reserve - gross_out))
 
         # Apply slippage tolerance (allow selling more tokens than expected)
         maximum_with_slippage = int(expected_input * (1 + slippage_tolerance))
@@ -466,6 +490,8 @@ async def sell_exact_out(
 
         print(f"Creator fee vault: {creator_fee_vault}")
         print(f"Platform fee vault: {platform_fee_vault}")
+
+        pool_state_data["fee_rate"] = await get_fee_rate(client, platform_config)
 
         # Calculate amounts using pool state data
         amount_out = int(amount_out_sol * LAMPORTS_PER_SOL)
@@ -672,7 +698,7 @@ async def run(token_mint: Pubkey, amount: float, slippage: float) -> None:
                     user_base_token
                 )
                 if token_account_info.value:
-                    token_balance = int(token_account_info.value.amount)
+                    token_balance = float(token_account_info.value.ui_amount_string)
                     print(f"Token balance: {token_balance:,} tokens")
 
                     # We don't know exactly how many tokens will be needed until we calculate from pool state

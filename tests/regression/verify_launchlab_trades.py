@@ -36,6 +36,9 @@ Offline machine checks, no network and no funds moved:
      wins on a large transfer, the higher rate on a small one.
   H. The curve manager re-reads a mint's transfer fees once its cache is as
      old as the fee-rate cache, so a fee set while the bot runs is priced in.
+  I. The letsbonk cookbook scripts quote from the current reserves and the live
+     fee: exact-in quotes equal the bot's curve math, and exact-out quotes are
+     the least input that still delivers the amount.
 
 Usage:
     uv run tests/regression/verify_launchlab_trades.py
@@ -43,11 +46,16 @@ Usage:
 
 import asyncio
 import base64
+import contextlib
+import importlib.util
+import io
 import json
+import os
 import struct
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import base58
 
@@ -55,6 +63,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from _fakes import _keys, _no_fee  # noqa: E402
+from solders.keypair import Keypair  # noqa: E402
 from solders.pubkey import Pubkey  # noqa: E402
 
 from core.pubkeys import WSOL_MINT, SystemAddresses  # noqa: E402
@@ -81,6 +90,7 @@ from trading.settings import TraderSettings  # noqa: E402
 from utils.idl_manager import get_idl_manager  # noqa: E402
 
 FIXTURE = Path(__file__).with_name("raw_stonkfun_trades_from_gettransaction.json")
+LETSBONK = PROJECT_ROOT / "cookbook" / "letsbonk"
 IDL = json.loads((PROJECT_ROOT / "idl" / "raydium_launchlab_idl.json").read_text())
 
 # Anchor's emit_cpi wraps an event in a self-invocation with this tag.
@@ -576,6 +586,82 @@ def check_h_transfer_fees_are_reread() -> bool:
     return ok
 
 
+def _load_letsbonk(variant: str) -> ModuleType:
+    """Import a letsbonk trade script; it opens its IDL relative to the repo root."""
+    path = LETSBONK / f"letsbonk_{variant}.py"
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    with (
+        contextlib.chdir(PROJECT_ROOT),
+        contextlib.redirect_stdout(io.StringIO()),
+        patch.dict(os.environ, SOLANA_PRIVATE_KEY=str(Keypair())),
+        patch.object(
+            sys, "path", [str(LETSBONK), str(LETSBONK.parent / "solana"), *sys.path]
+        ),
+    ):
+        spec.loader.exec_module(module)
+    return module
+
+
+def check_i_letsbonk_scripts_quote_the_current_price() -> bool:
+    """I: the letsbonk scripts' quotes against the bot's curve math."""
+    buy_in, buy_out, sell_in, sell_out = map(
+        _load_letsbonk,
+        (
+            "buy_token_exact_in",
+            "buy_token_exact_out",
+            "sell_token_exact_in",
+            "sell_token_exact_out",
+        ),
+    )
+    ok = True
+    for entry in json.loads(FIXTURE.read_text()):
+        event = _trade(entry)["event"]
+        pool = asyncio.run(_priced_pool(entry, event))
+        rate = pool["fee_rate"]
+        configs = _FixtureClient(
+            {
+                buy_in.GLOBAL_CONFIG: base64.b64decode(
+                    entry["accounts_base64"]["global_config"]
+                ),
+                pool["platform_config"]: base64.b64decode(
+                    entry["accounts_base64"]["platform_config"]
+                ),
+            }
+        )
+
+        async def read(keys: list[Pubkey], client: object = configs) -> object:
+            return SimpleNamespace(value=await client.get_multiple_accounts(keys))
+
+        reader = SimpleNamespace(get_multiple_accounts=read)
+        for module in (buy_in, buy_out, sell_in, sell_out):
+            ok &= (
+                asyncio.run(module.get_fee_rate(reader, pool["platform_config"]))
+                == rate
+            )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            for spend in (1_000_000, 1_234_567_891):
+                tokens = buy_amount_out(pool, spend, rate)
+                quote = buy_in.calculate_minimum_amount_out_from_pool_state
+                ok &= quote(pool, spend, 0) == tokens
+                needed = buy_out.calculate_maximum_amount_in_from_pool_state(
+                    pool, tokens, 0
+                )
+                ok &= buy_amount_out(pool, needed, rate) >= tokens
+                ok &= buy_amount_out(pool, needed - 1, rate) < tokens
+            for tokens in (1_000_000_000, 123_456_789_012):
+                paid = sell_amount_out(pool, tokens, rate)
+                quote = sell_in.calculate_minimum_amount_out_from_pool_state
+                ok &= quote(pool, tokens, 0) == paid
+                needed = sell_out.calculate_maximum_amount_in_from_pool_state(
+                    pool, paid, 0
+                )
+                ok &= sell_amount_out(pool, needed, rate) >= paid
+                ok &= sell_amount_out(pool, needed - 1, rate) < paid
+    return ok
+
+
 def main() -> int:
     """Run every check and report."""
     checks = [
@@ -595,6 +681,10 @@ def main() -> int:
         (
             "H: transfer fees are re-read on the fee clock",
             check_h_transfer_fees_are_reread,
+        ),
+        (
+            "I: letsbonk scripts quote the current price",
+            check_i_letsbonk_scripts_quote_the_current_price,
         ),
     ]
     passed = 0

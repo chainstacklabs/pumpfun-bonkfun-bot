@@ -54,6 +54,12 @@ DEFAULT_SLIPPAGE = 0.25
 # Transaction parameters
 SHARE_FEE_RATE = 0
 
+# The curve fee is a rate from each config, in parts per million.
+FEE_RATE_DENOMINATOR = 1_000_000
+GLOBAL_TRADE_FEE_RATE_OFFSET = 8 + 8 + 1 + 2 + 8
+PLATFORM_FEE_RATE_OFFSET = 8 + 8 + 32 + 32 + 3 * 8
+PLATFORM_CREATOR_FEE_RATE_OFFSET = PLATFORM_FEE_RATE_OFFSET + 8 + 64 + 256 + 256 + 32
+
 # Program IDs and addresses from Raydium LaunchLab
 RAYDIUM_LAUNCHLAB_PROGRAM_ID = Pubkey.from_string(
     "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"
@@ -197,6 +203,20 @@ async def get_pool_state_data(client: AsyncClient, pool_state: Pubkey) -> dict |
     except Exception as e:
         print(f"Error getting pool state data: {e}")
         return None
+
+
+async def get_fee_rate(client: AsyncClient, platform_config: Pubkey) -> int:
+    """Read the total curve fee, in parts per million: trade, platform and creator."""
+    global_info, platform_info = (
+        await client.get_multiple_accounts([GLOBAL_CONFIG, platform_config])
+    ).value
+    return (
+        struct.unpack_from("<Q", global_info.data, GLOBAL_TRADE_FEE_RATE_OFFSET)[0]
+        + struct.unpack_from("<Q", platform_info.data, PLATFORM_FEE_RATE_OFFSET)[0]
+        + struct.unpack_from(
+            "<Q", platform_info.data, PLATFORM_CREATOR_FEE_RATE_OFFSET
+        )[0]
+    )
 
 
 def get_associated_token_address(owner: Pubkey, mint: Pubkey) -> Pubkey:
@@ -353,7 +373,7 @@ def calculate_maximum_amount_in_from_pool_state(
     For buy_exact_out, we know the output amount and need to calculate the required input.
 
     Args:
-        pool_state_data: Decoded pool state data containing reserves
+        pool_state_data: Decoded pool state data containing reserves, plus `fee_rate`
         amount_out: Amount of base tokens to receive (exact output)
         slippage_tolerance: Slippage tolerance as a decimal (0.25 = 25%)
 
@@ -373,19 +393,24 @@ def calculate_maximum_amount_in_from_pool_state(
         print(f"  Real Base: {real_base:,}")
         print(f"  Real Quote: {real_quote:,}")
 
-        # Use virtual reserves for bonding curve calculation
-        # For exact output, we need to solve: amount_out = (amount_in * virtual_base) / (virtual_quote + amount_in)
-        # Rearranging: amount_in = (amount_out * virtual_quote) / (virtual_base - amount_out)
+        # The virtual reserves are fixed at launch; the real ones record every
+        # trade since, so the current price needs both.
+        base_reserve = virtual_base - real_base
+        quote_reserve = virtual_quote + real_quote
+        fee_rate = pool_state_data["fee_rate"]
+        print(f"  Curve fee: {fee_rate / FEE_RATE_DENOMINATOR:.2%}")
 
-        if virtual_base <= amount_out:
+        if base_reserve <= amount_out:
             raise ValueError(
-                f"Amount out ({amount_out}) cannot be >= virtual base reserves ({virtual_base})"
+                f"Amount out ({amount_out}) cannot be >= base reserves ({base_reserve})"
             )
 
-        # Calculate required input using rearranged constant product formula
-        numerator = amount_out * virtual_quote
-        denominator = virtual_base - amount_out
-        expected_input = numerator // denominator
+        # What has to reach the curve, then the input that leaves it after the fee.
+        # Both round up.
+        net_in = -(-amount_out * quote_reserve // (base_reserve - amount_out))
+        expected_input = -(
+            -net_in * FEE_RATE_DENOMINATOR // (FEE_RATE_DENOMINATOR - fee_rate)
+        )
 
         # Apply slippage tolerance (add buffer for price movement)
         maximum_with_slippage = int(expected_input * (1 + slippage_tolerance))
@@ -468,6 +493,8 @@ async def buy_exact_out(
         # LaunchLab coins are not all 6 decimals; base_decimals is already
         # in the pool state fetched above.
         amount_out_raw = int(amount_out * 10 ** pool_state_data["base_decimals"])
+
+        pool_state_data["fee_rate"] = await get_fee_rate(client, platform_config)
 
         # Calculate amounts using pool state data
         maximum_amount_in = calculate_maximum_amount_in_from_pool_state(
