@@ -5,6 +5,7 @@ import json
 from collections.abc import Awaitable, Callable
 
 import websockets
+from solders.signature import Signature
 
 from interfaces.core import Platform, PoolReady, TokenInfo
 from monitoring.base_listener import (
@@ -15,6 +16,10 @@ from monitoring.base_listener import (
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Now and then a node sends logs under the all-zero signature. No landed
+# transaction has it, so what those logs announce can't be relied on.
+UNSIGNED = str(Signature.default())
 
 # Solana logsSubscribe / blockSubscribe frames routinely exceed the websockets
 # library's 1 MiB default, which closes the connection with code 1009
@@ -216,11 +221,11 @@ class UniversalLogsListener(BaseTokenListener):
             # program, and that reads as a token-program bug rather than a
             # detection one. The blocks listener guards the same way on
             # `meta.err`.
-            if log_data.get("err") is not None:
+            signature = log_data.get("signature", "unknown")
+            if log_data.get("err") is not None or signature == UNSIGNED:
                 return None
 
             logs = log_data.get("logs", [])
-            signature = log_data.get("signature", "unknown")
 
             if self.pool_callback is not None:
                 await self._emit_pools(self._pools_from_logs(logs, signature))

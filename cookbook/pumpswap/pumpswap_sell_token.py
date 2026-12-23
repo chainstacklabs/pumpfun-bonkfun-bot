@@ -26,7 +26,7 @@ import base58
 from dotenv import load_dotenv
 from solana.rpc.async_api import AsyncClient
 from solana.rpc.commitment import Confirmed
-from solana.rpc.core import MemcmpOpts, TxOptsModel
+from solana.rpc.core import TxOptsModel
 from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
 from solders.instruction import AccountMeta, Instruction
 from solders.keypair import Keypair
@@ -65,6 +65,7 @@ SELL_DISCRIMINATOR = bytes.fromhex("33e685a4017f83ad")
 
 SOL = Pubkey.from_string("So11111111111111111111111111111111111111112")
 PUMP_AMM_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
+PUMP_PROGRAM_ID = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
 PUMP_SWAP_GLOBAL_CONFIG = Pubkey.from_string(
     "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw"
 )
@@ -100,7 +101,9 @@ BREAKING_FEE_RECIPIENTS = [
 
 # Pool account structure offsets
 POOL_DISCRIMINATOR_SIZE = 8
-POOL_BASE_MINT_OFFSET = 43  # Where base_mint field starts in pool account data
+# BondingCurve.quote_mint, discriminator included. SOL-paired coins leave it all
+# zeros, and curves from before other quotes existed are too short to hold it.
+CURVE_QUOTE_MINT_OFFSET = 83
 POOL_MAYHEM_MODE_OFFSET = 243  # Where is_mayhem_mode flag is stored
 POOL_IS_CASHBACK_OFFSET = 244
 # virtual_quote_reserves is an i128 appended after the flags. Pool fields
@@ -131,35 +134,15 @@ COMPUTE_UNIT_BUDGET = 150_000  # Max compute units for transaction
 # ============================================================================
 
 
-# coin_creator sits after discriminator(8) + pool_bump(1) + index(2) + six
-# pubkeys(192) + lp_supply(8). It is set only on a pool the coin graduated into
-# and left at the default on every other pool, so it is what tells the canonical
-# pool from a copy anyone can open against the same mint.
-POOL_COIN_CREATOR_OFFSET = 211
-
-
-def read_pool_coin_creator(data: bytes) -> Pubkey:
-    """Read a pool account's coin_creator.
-
-    Args:
-        data: Raw pool account data, discriminator included
-
-    Returns:
-        The pubkey, or the default one if the account is too short to hold it
-    """
-    end = POOL_COIN_CREATOR_OFFSET + 32
-    if len(data) < end:
-        return DEFAULT_COIN_CREATOR
-    return Pubkey.from_bytes(data[POOL_COIN_CREATOR_OFFSET:end])
-
-
 async def get_market_address_by_base_mint(
     client: AsyncClient, base_mint_address: Pubkey, amm_program_id: Pubkey
 ) -> Pubkey:
-    """Find the AMM pool address for a specific token.
+    """Derive the pool a pump.fun coin graduated into, and check it exists.
 
-    Uses getProgramAccounts RPC method with a memcmp filter to find the pool
-    that matches the given token mint address.
+    Migration creates it at index 0 under a PDA of the coin, so the mint and the
+    curve's quote mint give its address. Searching PumpSwap by base mint instead
+    needs a program scan, which RPC nodes refuse on a program this large, and
+    also turns up copies anyone can open against the same mint.
 
     Args:
         client: Solana RPC client
@@ -170,32 +153,38 @@ async def get_market_address_by_base_mint(
         Address of the coin's canonical pool
 
     Raises:
-        ValueError: If the coin has no canonical pool, or carries more than one
+        ValueError: If the coin has no canonical pool
     """
-    # MemcmpOpts takes the bytes base58-encoded, which a Pubkey's str already is.
-    filters = [MemcmpOpts(offset=POOL_BASE_MINT_OFFSET, bytes=str(base_mint_address))]
-    response = await client.get_program_accounts(
-        amm_program_id, encoding="base64", filters=filters
-    )
+    curve = Pubkey.find_program_address(
+        [b"bonding-curve", bytes(base_mint_address)], PUMP_PROGRAM_ID
+    )[0]
+    quote_mint = SOL
+    curve_info = (await client.get_account_info(curve)).value
+    if curve_info is not None:
+        end = CURVE_QUOTE_MINT_OFFSET + 32
+        raw = bytes(curve_info.data)[CURVE_QUOTE_MINT_OFFSET:end]
+        if len(raw) == 32 and any(raw):  # noqa: PLR2004 - a pubkey's length
+            quote_mint = Pubkey.from_bytes(raw)
 
-    canonical = [
-        account.pubkey
-        for account in response.value
-        if read_pool_coin_creator(bytes(account.account.data)) != DEFAULT_COIN_CREATOR
-    ]
-    if not canonical:
+    pool_authority = Pubkey.find_program_address(
+        [b"pool-authority", bytes(base_mint_address)], PUMP_PROGRAM_ID
+    )[0]
+    pool = Pubkey.find_program_address(
+        [
+            b"pool",
+            struct.pack("<H", 0),
+            bytes(pool_authority),
+            bytes(base_mint_address),
+            bytes(quote_mint),
+        ],
+        amm_program_id,
+    )[0]
+    if (await client.get_account_info(pool)).value is None:
         raise ValueError(
-            f"No canonical PumpSwap pool for {base_mint_address}. "
-            f"{len(response.value)} pool(s) carry this base mint, none of them "
-            f"created by graduation. Pass --pool to trade a specific one."
+            f"No canonical PumpSwap pool for {base_mint_address}: it has not "
+            f"graduated off its bonding curve. Pass --pool to trade another pool."
         )
-    if len(canonical) > 1:
-        listed = ", ".join(str(pool) for pool in canonical)
-        raise ValueError(
-            f"{len(canonical)} canonical pools for {base_mint_address}: {listed}. "
-            f"Pass --pool to choose one."
-        )
-    return canonical[0]
+    return pool
 
 
 async def get_market_data(client: AsyncClient, market_address: Pubkey) -> dict:

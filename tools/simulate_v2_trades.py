@@ -28,8 +28,13 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from dotenv import load_dotenv  # noqa: E402
 from solders.compute_budget import set_compute_unit_limit  # noqa: E402
-from solders.message import MessageV0  # noqa: E402
+from solders.message import (  # noqa: E402
+    MessageV0,
+    MessageV1,
+    TransactionConfig,
+)
 from solders.pubkey import Pubkey  # noqa: E402
+from solders.signature import Signature  # noqa: E402
 from solders.transaction import VersionedTransaction  # noqa: E402
 
 from core.client import SolanaClient  # noqa: E402
@@ -52,6 +57,9 @@ SIMULATED_TOKEN_AMOUNT = 20
 # Generous ceiling so simulation reports true consumption rather than hitting
 # the limit. The real bot uses the builder's tuned values.
 SIMULATION_CU_LIMIT = 400_000
+V0_TRANSACTION_MAX_BYTES = 1232
+# The default a v0 transaction gets. A v1 transaction has to state it.
+LOADED_ACCOUNTS_DATA_LIMIT = 64 * 1024 * 1024
 
 
 async def discover_mint(timeout_seconds: float = 45.0) -> Pubkey | None:
@@ -145,6 +153,12 @@ async def build_token_info(
     return token_info, state
 
 
+def unsigned(message: MessageV0 | MessageV1) -> VersionedTransaction:
+    """Wrap a message without signing it, so it can never run as a real trade."""
+    signatures = [Signature.default()] * message.header.num_required_signatures
+    return VersionedTransaction.populate(message, signatures)
+
+
 async def simulate(
     client: SolanaClient, wallet: Wallet, instructions: list, label: str
 ) -> bool:
@@ -152,7 +166,7 @@ async def simulate(
 
     Args:
         client: Solana RPC client
-        wallet: Wallet whose pubkey pays and signs
+        wallet: Wallet whose pubkey pays
         instructions: Instructions to simulate
         label: Human-readable name for output
 
@@ -166,7 +180,19 @@ async def simulate(
         [],
         blockhash,
     )
-    transaction = VersionedTransaction(message, [wallet.keypair])
+    transaction = unsigned(message)
+    if len(bytes(transaction)) > V0_TRANSACTION_MAX_BYTES:
+        # A buy and a sell together outgrow v0; v1 carries the budget in its header.
+        message = MessageV1.try_compile(
+            wallet.pubkey,
+            instructions,
+            blockhash,
+            TransactionConfig(
+                compute_unit_limit=SIMULATION_CU_LIMIT,
+                loaded_accounts_data_size_limit=LOADED_ACCOUNTS_DATA_LIMIT,
+            ),
+        )
+        transaction = unsigned(message)
 
     response = await client.post_rpc(
         {

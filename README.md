@@ -220,7 +220,9 @@ pump_bot_positions sell-all bots/bot-sniper-1-geyser.yaml
 ```
 
 - `status` lists each position with its venue, amount, entry price, current price and unrealized PnL, and flags pending buys, given-up positions and positions from another wallet or platform. It only reads, so it can run while the bot runs and needs no keystore password.
-- `sell-all` sells every position this wallet holds, except pending buys and positions from another platform, closes the emptied accounts and removes them from the file. It asks first unless you pass `--yes`, and won't run while a bot uses the file. It burns nothing: what it can't sell stays in the wallet and in the file, marked given up. Run it again to finish whatever a run left open.
+- `sell-all` sells every position in the file that this wallet holds, except pending buys and positions from another platform, closes the emptied accounts and removes them from the file. It asks first unless you pass `--yes`, and won't run while a bot uses the file. It burns nothing: what it can't sell stays in the wallet and in the file, marked given up. Run it again to finish whatever a run left open.
+
+Coins bought under `exit_strategy: manual` or `marry_mode` are never in the file, so neither command sees them. Sell those with `pumpfun-cli` or a cookbook script.
 
 If two bots in the folder share a name, pass the positions file with `--positions`; the other bot's file is `positions/<name>@<config file>.json`.
 

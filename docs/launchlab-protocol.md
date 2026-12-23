@@ -71,8 +71,8 @@ inner instruction there, and invisible to it.
 
 `buy_exact_in` and `sell_exact_in` take the IDL's 15 accounts, then three the
 program reads positionally: the system program, the platform fee vault
-`PDA([platform_config, quote_mint])` and the creator fee vault
-`PDA([creator, quote_mint])`. The pool is `PDA(["pool", base_mint, quote_mint])`.
+`PDA(["platform_fee_vault_seed", platform_config, quote_mint])` and the creator fee vault
+`PDA(["creator_fee_vault_seed", creator, quote_mint])`. The pool is `PDA(["pool", base_mint, quote_mint])`.
 Every one of these is keyed by the pool's quote mint.
 
 - **`buy_exact_in` spends all of `amount_in`.** The trader hands an exact-in

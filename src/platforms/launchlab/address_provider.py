@@ -79,7 +79,7 @@ class LaunchLabAddressProvider(AddressProvider):
 
     def derive_creator_fee_vault(self, creator: Pubkey, quote_mint: Pubkey) -> Pubkey:
         """Derive the vault the creator's share of curve fees accrues to."""
-        return _pda([bytes(creator), bytes(quote_mint)])
+        return _pda([b"creator_fee_vault_seed", bytes(creator), bytes(quote_mint)])
 
     def derive_platform_fee_vault(
         self, platform_config: Pubkey, quote_mint: Pubkey
@@ -88,7 +88,9 @@ class LaunchLabAddressProvider(AddressProvider):
 
         One per platform config and quote mint, shared by every pool on both.
         """
-        return _pda([bytes(platform_config), bytes(quote_mint)])
+        return _pda(
+            [b"platform_fee_vault_seed", bytes(platform_config), bytes(quote_mint)]
+        )
 
     def resolve_quote(self, token_info: TokenInfo) -> tuple[Pubkey, Pubkey]:
         """Return the coin's (quote mint, quote token program).

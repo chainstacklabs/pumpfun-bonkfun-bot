@@ -28,7 +28,9 @@ taken from the captured fixtures under `cookbook/pumpfun/decode/`:
   2. The same logs with `err: null` still yield a token, so the guard did not
      swallow genuine creates.
   3. A frame with no `err` key at all still yields a token.
-  4. The geyser subscription request still sets `failed = False`, which is what
+  4. A create under the all-zero signature yields no token: no landed
+     transaction has that signature.
+  5. The geyser subscription request still sets `failed = False`, which is what
      keeps the same hole closed there.
 
 Usage:
@@ -45,6 +47,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from _fakes import _check, _logs_from_fixture  # noqa: E402
+from solders.signature import Signature  # noqa: E402
 
 from interfaces.core import Platform, TokenInfo  # noqa: E402
 from monitoring.universal_geyser_listener import UniversalGeyserListener  # noqa: E402
@@ -138,8 +141,20 @@ async def check_missing_err_key_is_still_detected() -> bool:
     )
 
 
+async def check_unsigned_create_yields_no_token() -> bool:
+    print("\n4. A create under the all-zero signature yields no token")
+    frame = _frame(_create_logs(), None)
+    frame["params"]["result"]["value"]["signature"] = str(Signature.default())
+    token_info = await _feed(frame)
+    return _check(
+        "handler return value",
+        token_info is None,
+        "None" if token_info is None else f"{token_info.symbol} ({token_info.mint})",
+    )
+
+
 def check_geyser_excludes_failed_transactions() -> bool:
-    print("\n4. The geyser subscription still asks the server to drop failed txs")
+    print("\n5. The geyser subscription still asks the server to drop failed txs")
     listener = UniversalGeyserListener(
         geyser_endpoint="stub.invalid:443",
         geyser_api_token="stub",  # noqa: S106 — offline stub, never connects
@@ -167,6 +182,7 @@ async def main() -> None:
         await check_reverted_create_yields_no_token(),
         await check_successful_create_is_still_detected(),
         await check_missing_err_key_is_still_detected(),
+        await check_unsigned_create_yields_no_token(),
         check_geyser_excludes_failed_transactions(),
     ]
 
