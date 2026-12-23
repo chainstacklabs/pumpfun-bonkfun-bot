@@ -13,9 +13,11 @@ Offline machine checks, no network and no funds moved:
      coin and for a USDC-paired one, from a client that refuses
      `getProgramAccounts`, and report a coin with no pool.
   B. The listeners subscribe with no `dataSize` filter.
-  C. A pool with no history yet, or a short one that began just before it was
-     seen, is new, however late the check runs; one with a full page of history,
-     or an old one, is not; an RPC error is raised rather than read as either.
+  C. A pool's age is asked of its creator, not the pool, whose history a busy
+     launch floods. One with no history yet, or whose first landed transaction
+     came just before it was seen, is new, however late the check runs and
+     whatever failed before; one with a full page of history, or an old one, is
+     not; an RPC error is raised rather than read as either.
   D. The logs listeners report a transaction once, never one that reverted, and
      never the all-zero signature; a revert does not hide a later success.
   E. The comparison tool retries a failed age check, shares one answer between
@@ -157,8 +159,10 @@ class _Session:
 
     def __init__(self, reply: dict) -> None:
         self.reply = reply
+        self.asked: str | None = None
 
-    def post(self, *_args: object, **_kwargs: object) -> "_Session":
+    def post(self, _url: str | None, json: dict) -> "_Session":
+        self.asked = json["params"][0]
         return self
 
     async def __aenter__(self) -> "_Session":
@@ -181,12 +185,14 @@ async def check_c_new_pools_by_history() -> bool:
             ([], now, True),
             ([{"blockTime": now}, {"blockTime": now - 5}], now, True),
             ([{"blockTime": now - 600}], now - 599, True),
+            ([{"blockTime": now}, {"blockTime": now - 90, "err": {}}], now, True),
             ([{"blockTime": now}, {"blockTime": now - 86_400}], now, False),
             ([{"blockTime": now}] * full, now, False),
         )
         for history, seen, expected in cases:
             session = _Session({"result": history})
-            ok &= await module.is_new_pool(session, "pool", seen) is expected
+            ok &= await module.is_new_pool(session, "creator", seen) is expected
+            ok &= session.asked == "creator"
         try:
             await module.is_new_pool(_Session({"error": {"code": 429}}), "pool", now)
             ok = False

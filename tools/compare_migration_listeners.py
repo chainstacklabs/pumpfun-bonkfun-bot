@@ -47,8 +47,9 @@ MARKET_DISCRIMINATOR = base58.b58encode(b"\xf1\x9am\x04\x11\xb1m\xbc").decode()
 # in idl/pump_fun_idl.json — first 8 bytes of sha256("event:CreatePoolEvent").
 # See cookbook/solana/anchor_calculate_discriminator.py.
 CREATE_POOL_EVENT_DISCRIMINATOR = bytes.fromhex("b1310cd2a076a774")
-# A pool is new when its whole history fits in one short page and starts this
-# recently. Old pools notify on every trade, so each unseen one is looked up once.
+# Old pools notify on every trade, so each unseen one is looked up once. Its age is
+# read off its creator, the coin's own pool authority, which no trade names: a new
+# pool itself can collect hundreds of transactions within seconds.
 AGE_CHECK_SIGNATURES = 100
 NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
@@ -295,11 +296,11 @@ class DetectionTracker:
 
 
 async def is_new_pool(
-    session: aiohttp.ClientSession, pubkey: str, seen: float
+    session: aiohttp.ClientSession, creator: str, seen: float
 ) -> bool:
-    """Whether a pool was created moments before `seen`, from its history.
+    """Whether a pool was created moments before `seen`, from its creator's history.
 
-    A pool the RPC node has no confirmed transaction for yet counts as new: the
+    A creator the RPC node has no landed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
 
     Raises:
@@ -309,7 +310,7 @@ async def is_new_pool(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getSignaturesForAddress",
-        "params": [pubkey, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
+        "params": [creator, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
     }
     async with session.post(RPC_ENDPOINT, json=body) as response:
         reply = await response.json()
@@ -318,7 +319,9 @@ async def is_new_pool(
     history = reply["result"]
     if len(history) >= AGE_CHECK_SIGNATURES:
         return False
-    oldest = history[-1].get("blockTime") if history else None
+    # Failed attempts to migrate can come before the one that created the pool.
+    landed = [entry for entry in history if entry.get("err") is None]
+    oldest = landed[-1].get("blockTime") if landed else None
     return oldest is None or seen - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
@@ -573,47 +576,47 @@ class PoolAges:
         # tasks, and the end of the test waits for these.
         self.pending: set[asyncio.Task] = set()
 
-    async def is_new(self, pubkey: str, seen: float) -> bool:
-        """The answer for one pool, shared by every provider that asks.
+    async def is_new(self, creator: str, seen: float) -> bool:
+        """The answer for one pool's creator, shared by every provider that asks.
 
         Raises:
             Exception: If every attempt failed; the next call tries again
         """
-        lookup = self._lookups.get(pubkey)
+        lookup = self._lookups.get(creator)
         if lookup is None:
-            lookup = asyncio.create_task(self._look_up(pubkey, seen))
-            self._lookups[pubkey] = lookup
+            lookup = asyncio.create_task(self._look_up(creator, seen))
+            self._lookups[creator] = lookup
         try:
             return await lookup
         except Exception:
-            if self._lookups.get(pubkey) is lookup:
-                del self._lookups[pubkey]
+            if self._lookups.get(creator) is lookup:
+                del self._lookups[creator]
             raise
 
-    async def _look_up(self, pubkey: str, seen: float) -> bool:
+    async def _look_up(self, creator: str, seen: float) -> bool:
         async with self._limit:
             for _ in range(AGE_CHECK_ATTEMPTS - 1):
                 try:
-                    return await is_new_pool(self._session, pubkey, seen)
+                    return await is_new_pool(self._session, creator, seen)
                 except Exception:
                     await asyncio.sleep(AGE_CHECK_RETRY_SECONDS)
-            return await is_new_pool(self._session, pubkey, seen)
+            return await is_new_pool(self._session, creator, seen)
 
 
 async def record_market_if_new(  # noqa: PLR0913, PLR0917 - one detection's facts
     tracker: DetectionTracker,
     provider_name: str,
     ages: PoolAges,
-    pubkey: str,
+    creator: str,
     base_mint: str,
     seen: float,
 ) -> None:
     """Record a detection at the time it was `seen`, unless the pool is an old one."""
     try:
-        if await ages.is_new(pubkey, seen):
+        if await ages.is_new(creator, seen):
             tracker.add_market(base_mint, provider_name, seen)
     except Exception as e:
-        print(f"[ERROR] Could not check the age of {pubkey}: {type(e).__name__}")
+        print(f"[ERROR] Could not check the age of {base_mint}'s pool: {type(e).__name__}")
 
 
 async def listen_for_markets(
@@ -714,7 +717,7 @@ async def listen_for_markets(
                                         tracker,
                                         provider_name,
                                         ages,
-                                        pubkey,
+                                        parsed["creator"],
                                         base_mint,
                                         seen,
                                     )

@@ -1,5 +1,5 @@
 """Monitors Solana for new Pump AMM markets via WebSocket.
-Every trade in an existing market notifies too, so each unseen one is checked against its transaction history and only
+Every trade in an existing market notifies too, so each unseen one is checked against its creator's history and only
 a market created moments ago is printed. Parses market account data (e.g., mints, token accounts, creator) and excludes
 user-created markets. May also detect non-migration-based markets (if they created by a program).
 
@@ -33,8 +33,9 @@ WEBSOCKET_MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 RPC_ENDPOINT = os.environ.get("SOLANA_NODE_RPC_ENDPOINT")
 PUMP_AMM_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
 
-# A pool is new when its whole history fits in one short page and starts this
-# recently. Old pools notify on every trade, so each unseen one is looked up once.
+# Old pools notify on every trade, so each unseen one is looked up once. Its age is
+# read off its creator, the coin's own pool authority, which no trade names: a new
+# pool itself can collect hundreds of transactions within seconds.
 AGE_CHECK_SIGNATURES = 100
 NEW_POOL_MAX_AGE_SECONDS = 60
 MAX_CONCURRENT_AGE_CHECKS = 10
@@ -45,11 +46,11 @@ QUOTE_MINT_SOL = base58.b58encode(
 
 
 async def is_new_pool(
-    session: aiohttp.ClientSession, pubkey: str, seen: float
+    session: aiohttp.ClientSession, creator: str, seen: float
 ) -> bool:
-    """Whether a pool was created moments before `seen`, from its history.
+    """Whether a pool was created moments before `seen`, from its creator's history.
 
-    A pool the RPC node has no confirmed transaction for yet counts as new: the
+    A creator the RPC node has no landed transaction for yet counts as new: the
     notification arrives at `processed`, ahead of the history.
 
     Raises:
@@ -59,7 +60,7 @@ async def is_new_pool(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getSignaturesForAddress",
-        "params": [pubkey, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
+        "params": [creator, {"limit": AGE_CHECK_SIGNATURES, "commitment": "confirmed"}],
     }
     async with session.post(RPC_ENDPOINT, json=body) as response:
         reply = await response.json()
@@ -68,7 +69,9 @@ async def is_new_pool(
     history = reply["result"]
     if len(history) >= AGE_CHECK_SIGNATURES:
         return False
-    oldest = history[-1].get("blockTime") if history else None
+    # Failed attempts to migrate can come before the one that created the pool.
+    landed = [entry for entry in history if entry.get("err") is None]
+    oldest = landed[-1].get("blockTime") if landed else None
     return oldest is None or seen - oldest <= NEW_POOL_MAX_AGE_SECONDS
 
 
@@ -139,7 +142,7 @@ async def report_if_new(
     """Print a pool seen for the first time, unless it is an old one trading."""
     try:
         async with checks:
-            is_new = await is_new_pool(session, pubkey, seen)
+            is_new = await is_new_pool(session, parsed["creator"], seen)
     except Exception as e:
         # Forget it, so its next notification is checked again.
         known_pubkeys.discard(pubkey)
@@ -163,6 +166,8 @@ async def listen_new_markets():
 
 async def _listen(session: aiohttp.ClientSession) -> None:
     known_pubkeys: set[str] = set()
+    # Kept when a check fails, so a later one still measures from the first sight.
+    first_seen: dict[str, float] = {}
     checks = asyncio.Semaphore(MAX_CONCURRENT_AGE_CHECKS)
     # asyncio keeps only weak references to tasks; hold them until they finish.
     tasks: set[asyncio.Task] = set()
@@ -214,6 +219,7 @@ async def _listen(session: aiohttp.ClientSession) -> None:
                         if pubkey in known_pubkeys:
                             continue
                         known_pubkeys.add(pubkey)
+                        seen = first_seen.setdefault(pubkey, time.time())
 
                         if not raw_account_data:
                             print("[ERROR] Account data is empty")
@@ -235,7 +241,7 @@ async def _listen(session: aiohttp.ClientSession) -> None:
                                     known_pubkeys,
                                     pubkey,
                                     slot,
-                                    time.time(),
+                                    seen,
                                     parsed,
                                 )
                             )
