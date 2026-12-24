@@ -6,12 +6,16 @@ on:
   pull_request_review_comment:
     types: [created]
 
+permissions:
+  issues: write
+  pull-requests: write
+
 jobs:
   check_comment:
     runs-on: ubuntu-latest
     steps:
       - name: Check for suspicious patterns
-        uses: actions/github-script@v6
+        uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
@@ -106,7 +110,7 @@ jobs:
                     body: warningMessage
                   });
                 } catch (e) {
-                  console.log('Failed to create comment:', e);
+                  core.warning(`Failed to create comment: ${e.message}`);
                 }
                 
                 try {
@@ -118,7 +122,7 @@ jobs:
                     labels: ['potential-scam']
                   });
                 } catch (e) {
-                  console.log('Failed to add label:', e);
+                  core.warning(`Failed to add label: ${e.message}`);
                 }
               }
             } catch (e) {
