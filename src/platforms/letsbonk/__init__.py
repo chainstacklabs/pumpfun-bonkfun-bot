@@ -12,8 +12,13 @@ from platforms.launchlab import (
     LaunchLabInstructionBuilder,
 )
 
+# A config's name is whatever its creator typed, and many call themselves
+# letsbonk.fun. These two are the ones Raydium lists that share a fee wallet.
 PLATFORM_CONFIGS: Final[frozenset[Pubkey]] = frozenset(
-    {Pubkey.from_string("5thqcDwKp5QQ8US4XRMoseGeGbmLKMmoKZmS6zHrQAsA")}
+    {
+        Pubkey.from_string("FfYek5vEz23cMkWsdJwG2oa6EphsvXSHrGpdALN4g6W1"),
+        Pubkey.from_string("BuM6KDpWiTcxvrpXywWFiw45R2RNH8WURdvqoTDV1BW4"),
+    }
 )
 
 

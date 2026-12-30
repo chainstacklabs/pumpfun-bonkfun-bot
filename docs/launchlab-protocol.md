@@ -17,9 +17,14 @@ created under. Every launch and every trade names one, at account 3.
 
 | Platform | Platform configs |
 |---|---|
-| letsbonk.fun | `5thqcDwKp5QQ8US4XRMoseGeGbmLKMmoKZmS6zHrQAsA` |
+| letsbonk.fun | `FfYek5vEz23cMkWsdJwG2oa6EphsvXSHrGpdALN4g6W1`, `BuM6KDpWiTcxvrpXywWFiw45R2RNH8WURdvqoTDV1BW4` |
 | StonkFun, standard | `4E876qZTE9FJMrBzgVtBrSrzz2TLivB5Y5QXPjB4gZL7` |
 | StonkFun, reward | `6BwHHDg3u1854jC8PDLXvR4spTcLNaoBxLJNGC4nTESt` |
+
+A config's name and website are whatever its creator typed, and dozens call
+themselves letsbonk.fun: check an address against Raydium's list,
+`https://launch-mint-v1.raydium.io/main/platforms`, and its recent launches, not
+its name.
 
 Any other launchpad is reached through `platform: launchlab`, which takes a
 launch under any platform config; `launchlab.platform_configs` narrows it, and

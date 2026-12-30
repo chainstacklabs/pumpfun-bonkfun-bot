@@ -271,9 +271,12 @@ letsbonk.fun, StonkFun and many smaller launchpads run on one program, Raydium L
 platform: "launchlab"
 launchlab:
   platform_configs:                 # omit to take every launchpad
-    - "5thqcDwKp5QQ8US4XRMoseGeGbmLKMmoKZmS6zHrQAsA"   # letsbonk.fun
+    - "FfYek5vEz23cMkWsdJwG2oa6EphsvXSHrGpdALN4g6W1"   # letsbonk.fun
+    - "BuM6KDpWiTcxvrpXywWFiw45R2RNH8WURdvqoTDV1BW4"   # letsbonk.fun
     - "6BwHHDg3u1854jC8PDLXvR4spTcLNaoBxLJNGC4nTESt"   # StonkFun reward coins
 ```
+
+Many letsbonk.fun coins are paired with BONK rather than SOL: to buy those, add BONK's mint to `quote_amounts` and hold BONK in the wallet.
 
 On `lets_bonk` or `stonk_fun` the list can only narrow the preset. Without a list, the listener sees every trade on the program, not just launches. `trades/trades.log` names each coin's platform config. Only constant-product curves are bought; fixed-price and linear launches are skipped.
 
