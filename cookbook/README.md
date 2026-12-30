@@ -32,8 +32,10 @@ uv run cookbook/pumpfun/trade/pumpfun_buy_token.py <MINT> 0.001 --slippage 0.3
 uv run cookbook/pumpswap/pumpswap_buy_token.py <MINT>          # amount defaults
 ```
 
-`--help` lists the defaults on any of them. The decode scripts need no arguments at
-all — they fall back to the fixture beside them.
+`--help` lists the defaults on the scripts that take arguments. The listeners that take
+none ignore it and start watching; `pumpfun_capture_transactions_blocksubscribe.py`
+writes a file per transaction until you stop it. The decode scripts need no arguments
+at all — they fall back to the fixture beside them.
 
 Two modules are imported by other scripts rather than run:
 [`solana/solana_transaction_status.py`](solana/solana_transaction_status.py) (did the
@@ -140,7 +142,8 @@ Where a coin trades after it graduates.
 ## letsbonk.fun
 
 Built on Raydium LaunchLab, which quotes in two directions: *exact in* fixes what you
-spend, *exact out* fixes what you receive.
+spend, *exact out* fixes what you receive. They trade SOL-paired coins only, not the
+BONK-paired ones.
 
 | Script | What it does |
 |---|---|

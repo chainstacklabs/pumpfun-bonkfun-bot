@@ -126,7 +126,9 @@ async def collect(
         )
 
         if dry_run:
-            result = await client.simulate_transaction(transaction)
+            result = await client.simulate_transaction(
+                transaction, replace_recent_blockhash=True
+            )
             print(f"\nSimulated: error={result.value.err}")
             print(f"Compute units: {result.value.units_consumed}")
             return

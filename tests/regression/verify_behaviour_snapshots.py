@@ -387,7 +387,7 @@ async def build_instructions() -> dict:
             LetsBonkAddressProvider(),
             _launch_token(
                 Platform.LETS_BONK,
-                next(iter(LETSBONK_CONFIGS)),
+                min(LETSBONK_CONFIGS),
                 WSOL_MINT,
                 SystemAddresses.TOKEN_PROGRAM,
                 token_program=SystemAddresses.TOKEN_PROGRAM,

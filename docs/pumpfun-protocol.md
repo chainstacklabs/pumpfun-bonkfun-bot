@@ -2,7 +2,7 @@
 
 The IDLs under `idl/` are vendored verbatim from `github.com/pump-fun/pump-public-docs`
 (`idl/pump.json` → `pump_fun_idl.json`, `pump_amm.json` → `pump_swap_idl.json`,
-`pump_fees.json`), upstream commit `8109141`. Refresh them from upstream rather
+`pump_fees.json`), upstream commit `e244b35`. Refresh them from upstream rather
 than hand-editing, and note the upstream commit in the commit message. They are
 not the reference for account counts: they under-report PumpSwap's `buy` and
 `sell`, `create_v2` (accounts 17-20) and `migrate_v2`, all listed below, and
