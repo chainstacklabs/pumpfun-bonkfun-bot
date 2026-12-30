@@ -309,7 +309,9 @@ async def buy(mint: Pubkey, amount: float, slippage: float, *, dry_run: bool) ->
             MessageV0.try_compile(user, instructions, [], blockhash), [payer]
         )
         if dry_run:
-            result = await client.simulate_transaction(transaction)
+            result = await client.simulate_transaction(
+                transaction, replace_recent_blockhash=True
+            )
             print(f"\nSimulated: error={result.value.err}")
             print(f"Compute units: {result.value.units_consumed}")
             if result.value.err:

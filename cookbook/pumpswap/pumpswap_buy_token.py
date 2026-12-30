@@ -750,7 +750,9 @@ async def buy_pump_swap(
     tx = VersionedTransaction(message=msg, keypairs=[payer])
 
     # Simulate first to catch errors before sending
-    simulation = await client.simulate_transaction(tx)
+    simulation = await client.simulate_transaction(
+        tx, replace_recent_blockhash=True
+    )
     if simulation.value.err:
         print(f"Simulation error: {simulation.value.err}")
         for log in simulation.value.logs or []:

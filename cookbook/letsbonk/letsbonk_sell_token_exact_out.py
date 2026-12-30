@@ -631,7 +631,9 @@ async def sell_exact_out(
         transaction = VersionedTransaction(message, [PAYER])
 
         print("Simulating transaction...")
-        simulation = await client.simulate_transaction(transaction)
+        simulation = await client.simulate_transaction(
+            transaction, replace_recent_blockhash=True
+        )
 
         if simulation.value.err:
             print(f"Simulation failed: {simulation.value.err}")

@@ -353,7 +353,9 @@ async def buy_token(
 
         print("Simulating transaction...")
         try:
-            sim_result = await client.simulate_transaction(transaction)
+            sim_result = await client.simulate_transaction(
+                transaction, replace_recent_blockhash=True
+            )
             print(f"Simulation result: {sim_result}")
             if sim_result.value.err:
                 print(f"Simulation error: {sim_result.value.err}")
